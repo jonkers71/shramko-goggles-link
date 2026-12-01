@@ -208,8 +208,15 @@ def session(args, ffmpeg, capture, encoder, fps):
     Returns a dict: reason ('lost' = goggles gone, 'ended' = ffmpeg stopped, 'blind' = the
     goggles never displayed a frame), shown, sent, seconds, err.
     """
-    cmd = encoder_command(ffmpeg, args.source, fps, args.mbit, args.display, args.keyframe_seconds,
-                          frames=args.frames, encoder=encoder, capture=capture)
+    native = encoder == 'VideoToolbox'
+    if native:
+        cmd = [args.macos_helper, args.source, str(fps), str(args.frames), str(args.display),
+               str(args.mbit), str(args.keyframe_seconds)]
+        if getattr(args, 'macos_window', None):
+            cmd.append(args.macos_window)
+    else:
+        cmd = encoder_command(ffmpeg, args.source, fps, args.mbit, args.display, args.keyframe_seconds,
+                              frames=args.frames, encoder=encoder, capture=capture)
     try:
         sock = socket.create_connection((args.host, args.port), timeout=10)
     except OSError as e:
@@ -221,15 +228,18 @@ def session(args, ffmpeg, capture, encoder, fps):
     stop = threading.Event()
     result = dict(reason='ended', shown=0, sent=0, seconds=0.0, err='')
     proc = None
+    reader = None
     try:
         sock.sendall(ep.stream_msg(WIDTH, HEIGHT, fps))
         if args.headtrack:
             sock.sendall(ep.ctrl_msg(ep.EP_OP_HEADTRACK, 1))
         opentrack = OpentrackForwarder(args.opentrack_port)
-        t = threading.Thread(target=reader_loop, args=(sock, stats, opentrack, stop, args.on_goggles_log),
-                             daemon=True)
-        t.start()
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+        reader = threading.Thread(
+            target=reader_loop, args=(sock, stats, opentrack, stop, args.on_goggles_log), daemon=True,
+        )
+        reader.start()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=None if native else subprocess.PIPE, bufsize=0,
                                 creationflags=NO_WINDOW)
         splitter = AccessUnitSplitter()
         t0 = time.monotonic()
@@ -237,14 +247,21 @@ def session(args, ffmpeg, capture, encoder, fps):
         confirmed = False
         while not stop.is_set():
             chunk = proc.stdout.read(1 << 16)
-            if not chunk:
-                break
-            for au in splitter.feed(chunk):
+            if chunk:
+                units = splitter.feed(chunk)
+            else:
+                returncode = proc.wait()
+                if native and returncode:
+                    raise StreamError('macOS encoder exited with status %d' % returncode)
+                units = splitter.flush() if returncode == 0 else []
+            for au in units:
                 key = is_idr(au)
                 sock.sendall(ep.video_msg(au, int(time.monotonic() * 1e6), key))
                 stats['sent'] += 1
                 stats['keys'] += key
                 stats['bytes'] += len(au)
+            if not chunk:
+                break
             now = time.monotonic()
             if not confirmed and stats['shown'] >= 30:
                 confirmed = True
@@ -268,10 +285,23 @@ def session(args, ffmpeg, capture, encoder, fps):
         if proc is not None:
             proc.kill()
             try:
-                result['err'] = (result['err'] + ' ' +
-                                 proc.stderr.read().decode('utf-8', 'replace').strip()[-800:]).strip()
+                if proc.stderr is not None:
+                    result['err'] = (result['err'] + ' ' +
+                                     proc.stderr.read().decode('utf-8', 'replace').strip()[-800:]).strip()
             except OSError:
                 pass
+            finally:
+                proc.wait()
+                proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+        if native and args.frames and reader is not None:
+            # Let the receiver see EOF while the reader collects final FRAME messages.
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            reader.join(timeout=1)
         stop.set()
         try:
             sock.close()
@@ -286,13 +316,27 @@ def session(args, ffmpeg, capture, encoder, fps):
 
 def run(args, log=print):
     """Keep the picture in the goggles: pick a working pipeline, restart it when capture stops."""
-    ffmpeg = find_ffmpeg(args.ffmpeg)
-    log('Choosing how to grab and encode the screen on this PC...')
-    pipelines = working_pipelines(ffmpeg, args.source, args.display, args.encoder, args.capture, log=log)
+    if getattr(args, 'macos_helper', None):
+        if sys.platform != 'darwin':
+            raise StreamError('--macos-helper requires macOS')
+        if args.capture or args.encoder:
+            raise StreamError('--macos-helper cannot be combined with --capture or --encoder')
+        helper = Path(args.macos_helper).expanduser().resolve()
+        if not helper.is_file() or not os.access(helper, os.X_OK):
+            raise StreamError('macOS encoder is missing or not executable: %s' % helper)
+        args.macos_helper = str(helper)
+        ffmpeg = None
+        pipelines = [('ScreenCaptureKit' if args.source == 'desktop' else 'test', 'VideoToolbox')]
+    else:
+        if getattr(args, 'macos_window', None):
+            raise StreamError('--macos-window requires --macos-helper')
+        ffmpeg = find_ffmpeg(args.ffmpeg)
+        log('Choosing how to grab and encode the screen on this PC...')
+        pipelines = working_pipelines(ffmpeg, args.source, args.display, args.encoder, args.capture, log=log)
     total = dict(sent=0, shown=0, sessions=0)
     tried = []
     for capture, encoder in pipelines:
-        fps = args.fps or (SOFTWARE_FPS if encoder == 'libx264' else 100)
+        fps = args.fps or (SOFTWARE_FPS if encoder in ('libx264', 'VideoToolbox') else 100)
         tried.append('%s+%s' % (capture, encoder))
         log('Streaming with %s (%s), %d frames per second.' % (ENCODER_NAMES.get(encoder, encoder), capture, fps))
         quick_fails = 0
@@ -355,6 +399,8 @@ def parse_args(argv=None):
     p.add_argument('--blind-seconds', type=float, default=10.0,
                    help='give up on an encoder when the goggles show nothing for this long')
     p.add_argument('--ffmpeg')
+    p.add_argument('--macos-helper', help='path to the native macOS capture and encode executable')
+    p.add_argument('--macos-window', help='capture the largest window matching this app or title')
     p.add_argument('--quiet', action='store_true')
     args = p.parse_args(argv)
     args.on_stats = print

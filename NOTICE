@@ -24,7 +24,8 @@ software. Authorship and licenses are preserved. Pinned commits are in THIRD_PAR
 
 - dji-goggles3-pc-display — Copyright (c) suhocki — MIT License
   https://github.com/suhocki/dji-goggles3-pc-display
-  Role: reference for the H.264 encoder settings (a macOS Eyepiece sender); no code bundled.
+  Role: reference for the macOS encoder settings and source of the adapted H.264 header transformation.
+  Pinned at e8afdfc08d6995c8016e5983d28e2b396c38bb5f. See eyepiece-pc/macos/LICENSE.suhocki.
 
 - dji_protocol — Copyright (c) samuelsadok — no license file upstream
   https://github.com/samuelsadok/dji_protocol

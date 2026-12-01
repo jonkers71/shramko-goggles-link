@@ -8,7 +8,7 @@
 | [toolya](https://github.com/grom-labs/toolya) | grom-labs | AGPL-3.0 | Goggles 3: включение ADB по DUML (enable-план) | `62ad6ab` |
 | [natartos](https://github.com/grom-labs/natartos) | grom-labs | AGPL-3.0 | Goggles 3: моды в `/vendor`, overlay | `f51ba1d` |
 | Eyepiece (natartos PR #5) | zuim | AGPL-3.0 | Goggles 3: приёмник в очках + протокол EP | ветка `f51ba1d` |
-| [dji-goggles3-pc-display](https://github.com/suhocki/dji-goggles3-pc-display) | suhocki | MIT | Уроки кодера (Mac-передатчик Eyepiece), эталон настроек H.264 | — |
+| [dji-goggles3-pc-display](https://github.com/suhocki/dji-goggles3-pc-display) | suhocki | MIT | Mac-передатчик Eyepiece: настройки VideoToolbox и адаптация заголовков H.264 | `e8afdfc08d6995c8016e5983d28e2b396c38bb5f` |
 | [dji_protocol](https://github.com/samuelsadok/dji_protocol) | samuelsadok | (без файла лицензии) | Документация протоколов DJI | — |
 
 Из-за GPL-3.0 и AGPL-3.0 зависимостей этот репозиторий — **AGPL-3.0-or-later**. Код для очков, собранный из исходников natartos/Eyepiece, остаётся AGPL; атрибуция toolya сохраняется по их NOTICE.
