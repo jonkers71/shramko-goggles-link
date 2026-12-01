@@ -19,6 +19,7 @@ DUML handshake/enable flow ported from grom-labs/toolya cli/src/usb.rs (AGPL-3.0
 structure of DJI's libusb0 fork follows Ammaar-Alam/goggles-bridge usb_transport.py (GPL-3.0).
 """
 import ctypes as C
+import errno
 import os
 import sys
 import time
@@ -161,7 +162,9 @@ class Libusb0Link:
     def write(self, data, timeout_ms=500):
         import usb.core
         try:
-            self.dev.write(self.ep_out, data, timeout=timeout_ms)
+            written = self.dev.write(self.ep_out, data, timeout=timeout_ms)
+            if written != len(data):
+                raise UsbGone('short USB write: %d/%d bytes' % (written, len(data)))
         except usb.core.USBError as e:
             raise UsbGone(str(e).strip())
 
@@ -170,7 +173,8 @@ class Libusb0Link:
         try:
             return bytes(self.dev.read(self.ep_in, length, timeout=timeout_ms))
         except usb.core.USBError as e:
-            if e.errno == 110 or 'timeout' in str(e).lower() or getattr(e, 'backend_error_code', None) == -116:
+            if (isinstance(e, usb.core.USBTimeoutError) or e.errno in (errno.ETIMEDOUT, 110)
+                    or 'timeout' in str(e).lower() or getattr(e, 'backend_error_code', None) == -116):
                 return b''
             raise UsbGone(str(e).strip())
 
@@ -368,7 +372,8 @@ class Goggles:
             if not link.read(65536, DRAIN_MS):
                 break
 
-    def _handshake(self, link, plan):
+    @staticmethod
+    def _handshake(link, plan):
         blob = bytearray()
         for i, pkt in enumerate(plan['handshake']):
             try:
@@ -411,7 +416,7 @@ class Goggles:
     # ---- public ----------------------------------------------------------
     def detect(self):
         """Read-only: handshake each link, return dict(model, device_id, firmware)."""
-        plan = duml.enable_plan()
+        plan = duml.identity_plan()
         if self.adb_mode:
             return dict(model=None, device_id=None, firmware=None, adb=True,
                         note='ADB already enabled (Android interface present)')

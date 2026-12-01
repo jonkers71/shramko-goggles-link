@@ -86,8 +86,8 @@ class DumlPort:
         self.ep_in = ep_in          # low nibble; OR 0x80 for the IN address
 
 
-def enable_plan():
-    """Handshake packets, primary enable, candidate scan, expected reply, ports."""
+def identity_plan():
+    """Read-only USB handshake and expected identity reply."""
     init = [
         [0x2A, 0x1F, 0x10, 0x27, 0x40, 0x00, 0x01],
         [0x2A, 0x5C, 0x11, 0x27, 0x40, 0x00, 0x51, 0x04],
@@ -99,16 +99,19 @@ def enable_plan():
         body = [0x2A, 0xBC, (0x14 + i) & 0xFF, 0x27, 0x40, 0x00, 0x4F, 0x01, 0x00, i,
                 0x00, 0x00, 0xE8, 0x03, 0x00, 0x00]
         handshake.append(frame(body))
+    return dict(handshake=handshake, init_count=len(init), expect=EXPECT)
+
+
+def enable_plan():
+    """Handshake packets, primary enable, candidate scan, expected reply, ports."""
     cand_ids = [0x64, 0x65, 0x66, 0x63, 0x67, 0x60, 0x61, 0x62,
                 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F]
     candidates = [make_pkt(WMS, CMDSET_WMS, cid, [0x01], 0x40, 0x2711 + i)
                   for i, cid in enumerate(cand_ids)]
     return dict(
-        handshake=handshake,
-        init_count=4,
+        **identity_plan(),
         enable=adb_enable_pkt(0x2711),
         candidates=candidates,
-        expect=EXPECT,
         ports=[DumlPort(4, 0x04, 0x05), DumlPort(1, 0x01, 0x01)],
     )
 
