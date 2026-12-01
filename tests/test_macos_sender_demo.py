@@ -23,7 +23,8 @@ class DemoTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='eyepiece-test-')
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
-        self.state, self.logs = root, root / 'logs'
+        # The command tests stub the socket; its path need not share the log directory.
+        self.state, self.logs = Path('/tmp/eyepiece-test-socket'), root / 'logs'
         self.logs.mkdir()
         self.args = demo.parse_args(['synthetic', '--serial', 'fixture-device', '--receiver-ready'])
         self.server = Mock()
@@ -99,7 +100,8 @@ class DemoTests(unittest.TestCase):
         for failure in (KeyboardInterrupt(), subprocess.TimeoutExpired('sender', 35)):
             with self.subTest(failure=type(failure).__name__):
                 self.sender.wait.side_effect = failure
-                self.assertEqual(self.run_mock(type(failure))['status'], 'failed')
+                status = 'stopped' if isinstance(failure, KeyboardInterrupt) else 'failed'
+                self.assertEqual(self.run_mock(type(failure))['status'], status)
                 self.assertEqual(self.requests.call_args.args[0][-2:], ['--remove', 'tcp:32123'])
                 self.assertEqual([call.args[0] for call in self.stops.call_args_list],
                                  [self.sender, self.server])
@@ -144,6 +146,21 @@ class DemoTests(unittest.TestCase):
         custom = demo.parse_args([*base, '--adb', './tools/adb', '--helper', './tools/sckenc'])
         self.assertEqual(custom.adb, './tools/adb')
         self.assertEqual(custom.helper, Path('tools/sckenc'))
+
+    def test_continuous_and_timed_usb_require_prior_bounded_trial(self):
+        base = ['synthetic', '--serial', 'fixture-device', '--receiver-ready']
+        for options in (['--continuous'], ['--timed'], ['--frame-count', '601']):
+            with self.subTest(options=options), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                demo.parse_args([*base, *options])
+        bounded = demo.parse_args([*base, '--frame-count', '600'])
+        self.assertEqual(demo.frame_limit(bounded), 600)
+        continuous = demo.parse_args([*base, '--validated-live', '--continuous'])
+        self.assertEqual(demo.frame_limit(continuous), 0)
+        self.assertIsNone(demo.sender_timeout(continuous, 0))
+        self.assertIn('--single-session', demo.sender_command(continuous, 32123, 0))
+        timed = demo.parse_args(['synthetic', '--simulate', '--timed', '--seconds', '15'])
+        self.assertEqual(demo.frame_limit(timed), 0)
+        self.assertEqual(demo.sender_timeout(timed, 0), 40)
 
 
 class ConnectedSocket:

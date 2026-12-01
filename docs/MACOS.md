@@ -64,3 +64,20 @@ Logs and encoder statistics are under ignored `work/macos/live/demo-*/`. Keep th
 Start from `feature/macos-support`. Include your Mac model, macOS and toolchain versions, source type, requested and measured frame rate, and offline test results. Use synthetic patterns or a controlled window for reproducers and omit device identifiers from reports. Keep dependency caches, build products, and captures local.
 
 Useful contributions include capture cadence and latency measurements, H.264 validation across Apple Silicon generations, and improvements to read-only USB diagnostics. Live qualification still needs a known receiver on the target firmware, a separately reviewed activation and recovery procedure, and verification of visible video and clean exit. Keep the offline commands independent of receiver deployment.
+
+## Native SwiftUI application
+
+See the [app guide](../macos-app/README.md) for the local ARM64 build, exact-executable launcher, capture selection, Screen Recording diagnostics, and Simulation mode. USB mode requires an authorized device with compatible Eyepiece already running. The app performs no receiver provisioning.
+
+### M1 interactive Simulation results
+
+These observations were made at 1920×1080 with a 40 Mbit/s encoder target. The fake receiver acknowledges Eyepiece messages without decoding or displaying video.
+
+| Source and requested rate | Observed capture / encode fps | Median encode | Simulated FRAME reports |
+|---|---|---:|---:|
+| Synthetic at 60 fps | — / 60.0 | 6.9 ms | 600 |
+| Synthetic at 100 fps | — / 100.0 | 7.1 ms | 600 |
+| Moving window at 60 fps | 58.0 / 60.0 | 7.2 ms | 600 |
+| Moving window at 100 fps, 60 seconds | 60.0 / 100.0 | 7.1 ms | 6,000 |
+
+A separate continuous 100 fps window session was sampled at 11:31 with 60.1 capture fps, 100.2 encode fps, 99.9 send fps, 7.6 ms median and 10.4 ms p95 encoding time, and 68,842 cumulative simulated FRAME reports with zero reported drops. These figures are samples and counters. Live USB video, goggles hardware decode, and end-to-end display latency are still unverified for this app.

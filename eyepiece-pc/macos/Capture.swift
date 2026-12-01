@@ -175,15 +175,33 @@ private final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         return (image, sequence)
     }
 
+    private func captureFailure(_ stage: String, _ error: Error) -> VideoError {
+        let failure = error as NSError
+        return VideoError("ScreenCaptureKit helper \(stage) failed (\(failure.domain) \(failure.code), preflight=\(CGPreflightScreenCaptureAccess())): \(failure.localizedDescription)")
+    }
+
     @MainActor
     func start(_ options: Options) async throws -> SCStream {
-        guard CGPreflightScreenCaptureAccess() else {
-            _ = CGRequestScreenCaptureAccess()
-            throw VideoError("allow Screen Recording for the invoking app in System Settings, then retry")
+        log("Capture helper: preflight=\(CGPreflightScreenCaptureAccess()), executable=\(CommandLine.arguments[0])")
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        } catch {
+            throw captureFailure("source enumeration", error)
         }
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
         let filter: SCContentFilter
-        if options.window.isEmpty {
+        let environment = ProcessInfo.processInfo.environment
+        if let id = environment["SHRAMKO_CAPTURE_WINDOW_ID"] {
+            guard let window = content.windows.first(where: { String($0.windowID) == id }) else {
+                throw VideoError("selected window is no longer available; refresh sources")
+            }
+            filter = SCContentFilter(desktopIndependentWindow: window)
+        } else if let id = environment["SHRAMKO_CAPTURE_DISPLAY_ID"] {
+            guard let display = content.displays.first(where: { String($0.displayID) == id }) else {
+                throw VideoError("selected display is no longer available; refresh sources")
+            }
+            filter = SCContentFilter(display: display, excludingWindows: [])
+        } else if options.window.isEmpty {
             let displays = content.displays.sorted { $0.displayID < $1.displayID }
             guard options.display < displays.count else { throw VideoError("display index out of range") }
             filter = SCContentFilter(display: displays[options.display], excludingWindows: [])
@@ -208,7 +226,11 @@ private final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         config.backgroundColor = background
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue(label: "capture"))
-        try await stream.startCapture()
+        do {
+            try await stream.startCapture()
+        } catch {
+            throw captureFailure("stream start", error)
+        }
         return stream
     }
 }
@@ -267,7 +289,49 @@ private struct Main {
         var missedSlots = 0
         var lastSequence = 0
         var elapsed: [Double] = []
+        let structured = ProcessInfo.processInfo.environment["SHRAMKO_TELEMETRY_JSON"] == "1"
+        var sampleStart = start
+        var previousSequence = 0
+        var initialSequence = 0
+        let duration = ProcessInfo.processInfo.environment["SHRAMKO_CAPTURE_DURATION"]
+            .flatMap(UInt64.init).map { min($0, 300) * 1_000_000_000 }
+
+        func emitSample() {
+            guard !elapsed.isEmpty else { return }
+            let sorted = elapsed.sorted()
+            let seconds = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
+            if !structured { log(String(format: "frames=%d fps=%.2f capture=%d repeats=%d skipped=%d missed_slots=%d encode_ms_p50=%.2f p95=%.2f", frames, Double(frames) / seconds, lastSequence, repeats, skipped, missedSlots, sorted[sorted.count / 2], sorted[(sorted.count - 1) * 95 / 100])) }
+            if structured {
+                let now = DispatchTime.now().uptimeNanoseconds
+                let sampleSeconds = max(0.001, Double(now - sampleStart) / 1e9)
+                var fields: [String: Any] = [
+                    "event": "encoder", "elapsed_seconds": seconds,
+                    "encode_fps": Double(elapsed.count) / sampleSeconds,
+                    "latency_ms": sorted[sorted.count / 2],
+                    "latency_p95_ms": sorted[(sorted.count - 1) * 95 / 100],
+                    "avg_encode_fps": Double(frames) / max(0.001, seconds),
+                    "missed_slots": missedSlots,
+                ]
+                if pattern == nil {
+                    fields["capture_fps"] = Double(lastSequence - previousSequence) / sampleSeconds
+                    fields["avg_capture_fps"] = Double(lastSequence - initialSequence) / max(0.001, seconds)
+                    fields["repeated_frames"] = repeats
+                    fields["skipped_frames"] = skipped
+                }
+                if let data = try? JSONSerialization.data(withJSONObject: fields),
+                   let line = String(data: data, encoding: .utf8) {
+                    log(line)
+                }
+                sampleStart = now
+                previousSequence = lastSequence
+            }
+            elapsed.removeAll(keepingCapacity: true)
+        }
+
         while options.frames == 0 || frames < options.frames {
+            if let duration, frames > 0, DispatchTime.now().uptimeNanoseconds - start >= duration {
+                break
+            }
             let (captured, sequence) = try capture.latest()
             guard let buffer = pattern ?? captured else {
                 guard DispatchTime.now().uptimeNanoseconds - waitingSince < 10_000_000_000 else {
@@ -277,7 +341,7 @@ private struct Main {
                 continue
             }
             let now = DispatchTime.now().uptimeNanoseconds
-            if frames == 0 { start = now; due = now }
+            if frames == 0 { start = now; due = now; sampleStart = now; previousSequence = sequence; initialSequence = sequence }
             if now > due + interval {
                 let overdue = (now - due) / interval
                 missedSlots += Int(overdue)
@@ -294,16 +358,14 @@ private struct Main {
             try FileHandle.standardOutput.write(contentsOf: au)
             elapsed.append(latency)
             frames += 1
-            if elapsed.count == options.fps * 10 || frames == options.frames {
-                let sorted = elapsed.sorted()
-                let seconds = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
-                log(String(format: "frames=%d fps=%.2f capture=%d repeats=%d skipped=%d missed_slots=%d encode_ms_p50=%.2f p95=%.2f", frames, Double(frames) / seconds, lastSequence, repeats, skipped, missedSlots, sorted[sorted.count / 2], sorted[(sorted.count - 1) * 95 / 100]))
-                elapsed.removeAll(keepingCapacity: true)
+            if elapsed.count == options.fps * (structured ? 1 : 10) || frames == options.frames {
+                emitSample()
             }
             due += interval
             let after = DispatchTime.now().uptimeNanoseconds
             if due > after && frames != options.frames { try await Task.sleep(nanoseconds: due - after) }
         }
+        if structured { emitSample() }
         if let stream { try await stream.stopCapture() }
     }
 }
