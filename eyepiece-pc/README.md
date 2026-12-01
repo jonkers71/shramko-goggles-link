@@ -17,3 +17,9 @@ python selftest.py --source test --frames 300
 ## Требования
 - Windows, ffmpeg с ddagrab и libx264; аппаратные кодеры (NVENC, AMF, QSV) берутся, если есть. Кодер и захват выбираются пробой, выбор засчитывается только после кадров на дисплее очков.
 - Для живого потока: очки с запущенным Eyepiece и `adb forward tcp:42420 tcp:42420` (делает оркестратор).
+
+## macOS development
+
+The Apple Silicon sender uses ScreenCaptureKit and VideoToolbox. See the
+[macOS development guide](../docs/MACOS.md) for prerequisites, offline tests,
+and current validation limits.

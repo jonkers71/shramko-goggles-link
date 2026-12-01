@@ -20,6 +20,10 @@
 
 ---
 
+## macOS development
+
+The [macOS development guide](docs/MACOS.md) covers the native sender and offline testing. Live macOS video inside the goggles has not yet been validated.
+
 ## Questions this answers
 
 - **How do I use my DJI Goggles 3 as a PC monitor?** Plug the goggles into your PC with the USB cable and run Shramko Goggles Link. It makes the goggles a USB display and streams your Windows screen into them — no HDMI, no capture card.
