@@ -92,6 +92,7 @@ def main():
     p.add_argument('--fps', type=int)
     p.add_argument('--macos-helper')
     p.add_argument('--macos-window')
+    p.add_argument('--require-eyepiece-info', action='store_true')
     p.add_argument('--ffmpeg')
     p.add_argument('--out', type=Path, default=HERE.parent / 'work' / 'selftest.h264')
     a = p.parse_args()
@@ -102,6 +103,8 @@ def main():
     rx.start()
     argv = ['--port', str(rx.port), '--source', a.source,
             '--frames', str(a.frames), '--opentrack-port', '0', '--quiet']
+    if a.require_eyepiece_info:
+        argv.append('--require-eyepiece-info')
     for flag, value in (('--macos-helper', a.macos_helper), ('--macos-window', a.macos_window),
                         ('--ffmpeg', a.ffmpeg)):
         if value:

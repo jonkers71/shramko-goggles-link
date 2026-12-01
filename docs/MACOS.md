@@ -30,7 +30,7 @@ bash eyepiece-pc/macos/build.sh
 python3 orchestrator/duml.py
 python3 -m unittest discover -s tests -v
 python3 eyepiece-pc/selftest.py --source test --frames 300 --fps 60 \
-  --macos-helper ./work/macos/sckenc
+  --macos-helper ./work/macos/sckenc --require-eyepiece-info
 python3 eyepiece-pc/macos/validate.py work/selftest.h264 300
 ```
 
@@ -39,6 +39,25 @@ The loopback test binds an ephemeral port on `127.0.0.1`, checks Eyepiece framin
 For capture smoke tests, use `--source desktop` in the loopback command. Add `--macos-window 'App or window title'` to select a window. Use `--fps 100` with the synthetic source for the short experimental test.
 
 The standalone USB diagnostic requires PyUSB in your Python environment and libusb 1.0 installed on macOS. Run `python3 orchestrator/macos_usb_diagnostic.py --help` to see its options. Hardware checks are a separate activity from the offline suite.
+
+## Sender-only demonstration
+
+Use this runner only when a compatible Eyepiece video receiver is already running and waiting for a client on an explicitly selected, authorized USB device. It opens a scoped forward and checks the receiver's initial Eyepiece INFO on that same connection before sending STREAM or starting the encoder. INFO confirms the wire version and that the receiver advertises a video decoder. Live display and restoration still require direct observation. The runner performs no provisioning, activation, or firmware changes.
+
+Use Google Android SDK Platform-Tools with `--one-device` support (`adb help`). The runner defaults to `adb` on PATH and the encoder at `work/macos/sckenc` under this checkout. Override these with `--adb` and `--helper`. The isolated server needs an already-authorized ADB key. Supply its existing private key file with `--adb-key` when needed and keep it local. Stop if the runner reports the device is unauthorized.
+
+```bash
+python3 scripts/macos_sender_demo.py synthetic --receiver-ready \
+  --serial "$GOGGLES_SERIAL" --adb-key "$AUTHORIZED_ADB_KEY"
+python3 scripts/macos_sender_demo.py desktop --receiver-ready --display 0 --seconds 10 \
+  --serial "$GOGGLES_SERIAL" --adb-key "$AUTHORIZED_ADB_KEY"
+python3 scripts/macos_sender_demo.py window --receiver-ready --window 'Simulator' \
+  --serial "$GOGGLES_SERIAL" --adb-key "$AUTHORIZED_ADB_KEY"
+```
+
+Start with the 600-frame synthetic run at 1080p60. Use `--fps 100 --validated-60fps` only after successful live 60 fps playback and clean exit. Display and window modes require Screen Recording and run for ten seconds by default. The runner keeps its ADB socket and temporary state under the system temporary directory and cleans up its own processes and forward on exit or interruption. If the socket path is too long, select a shorter local `TMPDIR`.
+
+Logs and encoder statistics are under ignored `work/macos/live/demo-*/`. Keep them local. The synthetic threshold is 600 frames sent and at least 570 FRAME reports. Confirm visible motion and a clean return to the stock UI separately. Stop with Ctrl-C if the display is blank, frozen or corrupt, or USB or UI behavior changes unexpectedly. The offline unit suite exercises the runner with mocked ADB and a fake Eyepiece peer without opening any device connection.
 
 ## Contributing
 

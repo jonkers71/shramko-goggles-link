@@ -202,6 +202,31 @@ def reader_loop(sock, stats, opentrack, stop, on_log):
     stop.set()
 
 
+def require_video_receiver(sock):
+    """Read the waiting receiver's initial INFO on this same connection."""
+    deadline = time.monotonic() + 3
+    reader = ep.Reader()
+    try:
+        while time.monotonic() < deadline:
+            sock.settimeout(max(0.001, deadline - time.monotonic()))
+            chunk = sock.recv(256)
+            if not chunk:
+                break
+            for kind, _, payload in reader.feed(chunk):
+                if kind != ep.EP_INFO:
+                    continue
+                info = ep.parse_info(payload)
+                if info['version'] != ep.EP_VERSION or info['decoder'] not in (1, 2):
+                    raise StreamError('Eyepiece INFO reports an incompatible protocol or inactive video decoder')
+                print('Eyepiece INFO: protocol %d, decoder %d' % (info['version'], info['decoder']))
+                return
+    except (OSError, ValueError, struct.error) as error:
+        raise StreamError('could not read compatible Eyepiece INFO: %s' % error) from error
+    finally:
+        sock.settimeout(None)
+    raise StreamError('no compatible Eyepiece INFO from an already-running receiver')
+
+
 def session(args, ffmpeg, capture, encoder, fps):
     """One connection to the goggles with one grabber + encoder.
 
@@ -230,6 +255,8 @@ def session(args, ffmpeg, capture, encoder, fps):
     proc = None
     reader = None
     try:
+        if getattr(args, 'require_eyepiece_info', False):
+            require_video_receiver(sock)
         sock.sendall(ep.stream_msg(WIDTH, HEIGHT, fps))
         if args.headtrack:
             sock.sendall(ep.ctrl_msg(ep.EP_OP_HEADTRACK, 1))
@@ -401,6 +428,8 @@ def parse_args(argv=None):
     p.add_argument('--ffmpeg')
     p.add_argument('--macos-helper', help='path to the native macOS capture and encode executable')
     p.add_argument('--macos-window', help='capture the largest window matching this app or title')
+    p.add_argument('--require-eyepiece-info', action='store_true',
+                   help='require compatible video INFO before sending STREAM')
     p.add_argument('--quiet', action='store_true')
     args = p.parse_args(argv)
     args.on_stats = print
