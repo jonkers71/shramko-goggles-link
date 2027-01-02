@@ -100,10 +100,26 @@ public enum ReceivePhase: String, Sendable, Equatable, CaseIterable {
     }
 }
 
+/// The outcome of one recording of the helper's run (backend/gl_receive.py's `recordings`, from
+/// gui/recv/session.py): every ended recording of the run is listed, and one entry per Record the run refused.
+/// A later saved one never removes an earlier adverse entry.
+public struct RecordingOutcome: Equatable, Sendable {
+    /// 'saved', 'incomplete' (pictures never arrived: distinct from failed), 'failed', 'refused' (the Record
+    /// never got a file: `file` is empty).
+    public var result = ""
+    /// The kept or saved file (the raw H.264 for a failed one; empty for a refused Record).
+    public var file = ""
+    /// The plain-language cause, or what the save reported.
+    public var detail = ""
+
+    public init() {}
+}
+
 /// One `receive` line of the helper: the phase and the numbers it measured.
 public struct ReceiveStatus: Equatable, Sendable {
     public var phase: ReceivePhase = .idle
-    /// 'live', 'no_adapter', 'waiting_picture', 'picture_stopped', 'saved', 'record_failed', 'busy', 'error', ...
+    /// 'live', 'no_adapter', 'waiting_picture', 'picture_stopped', 'saved', 'record_failed', 'record_refused',
+    /// 'record_incomplete', 'busy', 'error', ...
     public var message = ""
     public var detail = ""
     public var width: Int?
@@ -116,8 +132,26 @@ public struct ReceiveStatus: Equatable, Sendable {
     public var recording = false
     public var recordFile = ""
     public var folder = ""
+    /// This program switched the share tile on but could not confirm it off again (T5, gl-wp3-fix1,
+    /// backend/gl_receive.py `tile_warning`): repeated with the same number until another incident.
+    public var tileWarning = ""
+    public var tileWarningSequence: Int?
+    /// Every recording's outcome of this run, in the order they ended (empty until one ends).
+    public var recordings: [RecordingOutcome] = []
 
     public init() {}
+}
+
+extension ReceiveStatus {
+    /// The messages that already name the run's adverse recording outcome (record_failed also covers a Record
+    /// that could not create its file). A non-zero exit of the helper then only repeats what the status line
+    /// says, so the model keeps the line instead of overwriting it with the generic error.
+    public static let recordOutcomeMessages: Set<String> = ["record_failed", "record_refused", "record_incomplete", "record_unknown"]
+
+    /// True while `message` is one of the specific recording outcomes (see `recordOutcomeMessages`).
+    public var hasRecordOutcome: Bool {
+        Self.recordOutcomeMessages.contains(message)
+    }
 }
 
 extension ReceiveStatus {
@@ -132,6 +166,7 @@ extension ReceiveStatus {
 /// A line the receiving helper wrote to its stderr.
 public enum ReceiveLine: Equatable, Sendable {
     case status(ReceiveStatus)
+    case tileWarning(Int, String)
     case log(String)
     case exit(Int)
     /// Anything else (a Python traceback, tool noise): shown as plain text.
@@ -146,6 +181,10 @@ public enum ReceiveLine: Equatable, Sendable {
               let kind = object["event"] as? String
         else { return .unparsed(line) }
         switch kind {
+        case "tile_warning":
+            guard let number = object["tile_warn_seq"] as? Int, number > 0,
+                  let text = object["tile_warning"] as? String, !text.isEmpty else { return .unparsed(line) }
+            return .tileWarning(number, text)
         case "receive":
             guard let phase = (object["phase"] as? String).flatMap(ReceivePhase.init(rawValue:)) else {
                 return .unparsed(line)
@@ -163,6 +202,22 @@ public enum ReceiveLine: Equatable, Sendable {
             status.recording = object["recording"] as? Bool ?? false
             status.recordFile = object["record_file"] as? String ?? ""
             status.folder = object["folder"] as? String ?? ""
+            status.tileWarning = object["tile_warning"] as? String ?? ""
+            status.tileWarningSequence = object["tile_warn_seq"] as? Int
+            // A malformed entry ends the usable prefix. A blank placeholder would prevent a later
+            // complete snapshot from extending the same history.
+            for item in object["recordings"] as? [Any] ?? [] {
+                guard let entry = item as? [String: Any],
+                      let result = entry["result"] as? String,
+                      ["saved", "failed", "incomplete", "refused", "unknown"].contains(result),
+                      let file = entry["file"] as? String,
+                      let detail = entry["detail"] as? String else { break }
+                var outcome = RecordingOutcome()
+                outcome.result = result
+                outcome.file = file
+                outcome.detail = detail
+                status.recordings.append(outcome)
+            }
             return .status(status)
         case "log":
             return .log(object["text"] as? String ?? "")

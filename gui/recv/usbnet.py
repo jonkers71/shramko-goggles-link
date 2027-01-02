@@ -211,6 +211,40 @@ def find_goggles(backend=None, port=None):
     is asked. With neither: one device on the bus id is the goggles, two are refused with their ports listed
     rather than guessed (CONTRIBUTING.md, safety rules) -- name one of them there and the choice is explicit.
     """
+    return _select(backend, port)[0]
+
+
+class UsbSelection:
+    """One consented Start. Keep the physical position across service attempts, fallback and open."""
+
+    def __init__(self, port=None):
+        self.port = port
+        self.locations = ''
+
+    def device(self, backend=None):
+        """Resolve again just before acquisition, handing the selected device directly to the link."""
+        device, locations = _select(backend, self.port)
+        if locations and not os.environ.get(USB_PORT_ENV, '').strip():
+            raise AmbiguousUsbDevices(errno.EINVAL, f'Multiple goggles on USB ({locations}). Connect only one.')
+        self.port, self.locations = _device_port(device), locations
+        return device
+
+    def check(self, backend=None):
+        """Read descriptors only. Return all locations when an explicit choice resolved several candidates."""
+        try:
+            self.device(backend)
+        except (AmbiguousUsbDevices, PortChoiceError):
+            raise
+        except UsbNetError as error:
+            pin = self.port or os.environ.get(USB_PORT_ENV, '').strip()
+            if pin:
+                where = format_usb_port(*parse_usb_port(pin))
+                raise PortChoiceError(errno.ENODEV, f'Cannot confirm the choice at {where}. {error.strerror}') from error
+            return ''  # absent device or driver and no choice: preserve the waiting / setup diagnostic
+        return self.locations
+
+
+def _select(backend, port):
     if usb is None:
         raise UsbNetError(errno.ENODEV, 'pyusb is not installed, so the goggles cannot be reached over USB')
     if port is None and os.environ.get(USB_PORT_ENV, '').strip():
@@ -227,9 +261,11 @@ def find_goggles(backend=None, port=None):
                                         'Turn on "OTG Wired Connection to Computer" with the cable out, '
                                         'then "Share Liveview to Mobile Device via Wi-Fi".')
     if port is not None:
-        for device in found:
-            if _device_port(device) == port:
-                return device
+        matches = [device for device in found if _device_port(device) == port]
+        if len(matches) > 1:
+            raise AmbiguousUsbDevices(errno.EINVAL, 'More than one match at %s. Connect only one.' % _where(matches))
+        if matches:
+            return matches[0], _where(found) if len(found) > 1 else ''
         raise PortChoiceError(errno.ENODEV, f'The goggles are not on {format_usb_port(*port)} (cable moved, or the '
                                             f'bus numbered again differently since); where this id is now: '
                                             f'{_where(found)}.')
@@ -239,7 +275,7 @@ def find_goggles(backend=None, port=None):
                                   f"({_where(found)}): the program does not guess which one is yours. "
                                   f"To choose one, set the environment variable {USB_PORT_ENV} to your "
                                   f"goggles' port before starting, e.g. {USB_PORT_ENV}=\"bus 3 port 1.4\".")
-    return found[0]
+    return found[0], ''
 
 
 def _message_type(message):

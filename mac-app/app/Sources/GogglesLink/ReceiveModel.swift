@@ -25,6 +25,11 @@ final class ReceiveModel {
     private(set) var lastText = ""
     /// The helper ended with a problem it could not describe in a status line.
     private(set) var endedBadly = false
+    /// Keep every incident until dismissed, including across Starts. Only the helper sequence resets.
+    private var warnings: [String] = []
+    private var seenWarning = 0
+    private(set) var dismissalCount = 0
+    var tileWarning: String { warnings.first ?? "" }
 
     let feeder = LiveVideoFeeder()
     private var process: ReceiveProcess?
@@ -38,6 +43,7 @@ final class ReceiveModel {
         guard !isRunning else { return }
         status = ReceiveStatus()
         status.phase = .preparing
+        seenWarning = 0
         isListening = false
         lastText = ""
         endedBadly = false
@@ -65,6 +71,23 @@ final class ReceiveModel {
         process?.requestStop()
     }
 
+    func dismissTileWarning(displayed: Int? = nil) {
+        guard !warnings.isEmpty, displayed == nil || displayed == dismissalCount else { return }
+        warnings.removeFirst()
+        dismissalCount += 1
+    }
+
+    private func rememberWarning(_ text: String, number: Int?) {
+        guard !text.isEmpty else { return }
+        if let number {
+            guard number > seenWarning else { return }
+            seenWarning = number
+        } else if !warnings.isEmpty {
+            return  // legacy helpers sent unnumbered warnings only on first occurrence
+        }
+        warnings.append(text)
+    }
+
     func setRecording(_ on: Bool) {
         guard canRecord else { return }
         process?.setRecording(on)
@@ -76,9 +99,24 @@ final class ReceiveModel {
 
     private func receive(_ line: ReceiveLine) {
         switch line {
-        case .status(let new):
+        case .status(var new):
+            // Results only ever accumulate within one run. Keep accepting live state even when
+            // a damaged snapshot drops or changes a result that the helper already reported.
+            let lostHistory = !new.recordings.starts(with: status.recordings)
+            if lostHistory {
+                new.recordings = status.recordings
+            }
+            // The pinned warning can also be the only evidence of a file that could not be created.
+            if status.hasRecordOutcome && new.phase != .error &&
+                (lostHistory || !new.hasRecordOutcome || new.detail.isEmpty) {
+                new.message = status.message
+                new.detail = status.detail
+            }
             status = new
             isListening = true
+            rememberWarning(new.tileWarning, number: new.tileWarningSequence)
+        case .tileWarning(let number, let text):
+            rememberWarning(text, number: number)
         case .log(let text):
             Self.logger.info("\(text, privacy: .public)")
         case .unparsed(let text):
@@ -94,7 +132,12 @@ final class ReceiveModel {
         isRunning = false
         isListening = false
         feeder.reset()
-        if exitCode != 0 && status.phase != .error {
+        // A non-zero exit only repeats an outcome the helper's last status line already named (a failed,
+        // refused or incomplete recording, or a Record that never got its file): keep that specific message
+        // and detail. Only a problem the helper could not describe becomes the generic error.
+        let interrupted = status.recording
+        status.recording = false
+        if (exitCode != 0 || interrupted) && status.phase != .error && !status.hasRecordOutcome {
             endedBadly = true
             status.phase = .error
             status.message = "error"

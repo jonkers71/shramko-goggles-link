@@ -24,7 +24,8 @@ import threading
 import time
 from collections import deque
 
-from gui.recv import share_switch
+from gui.recv import runlog, share_switch
+from gui.recv.ingress import Ingress, Lost
 from gui.recv.live_protocol import LiveProtocol
 from gui.recv.share_switch import ShareSwitch
 
@@ -117,7 +118,9 @@ def open_socket(address, host, port, local_port=None):
 
 
 class Source:
-    """The interface a ReceiveSession reads from. `dropped` counts units that never arrived whole."""
+    """The interface a ReceiveSession reads from. `dropped` counts units that never arrived whole. A source
+    that counts its arrivals also has `ingress` (gui/recv/ingress.py), which says to which Record interval each belongs;
+    there is no default here, so a source that wraps another (mac-app/backend/gl_receive.py) passes the inner one on."""
 
     name = 'source'
     dropped = 0
@@ -155,13 +158,14 @@ class UdpLiveSource(Source):
     name = 'udp'
 
     def __init__(self, host=GOGGLES_HOST, port=GOGGLES_PORT, local_port=LOCAL_PORT, clock=time.monotonic,
-                 platform=None, usb_opener=None, log=None, answer_s=OTG_ANSWER_S):
+                 platform=None, usb_opener=None, log=None, answer_s=OTG_ANSWER_S, usb_port=None):
         self.host, self.port, self.local_port = host, port, local_port
         self._clock = clock
         self._log = log or share_switch.run_log
         self._answer_s = answer_s
         self._platform = sys.platform if platform is None else platform
         self._usb_opener = usb_opener
+        self._usb_port = usb_port
         self._usb_sock = None           # an opened USB link waiting for open()
         self.net = None
         self.via = ''                   # 'udp' (the OS network) or 'usb' (RNDIS over libusb, macOS)
@@ -171,7 +175,8 @@ class UdpLiveSource(Source):
                                         # window message's detail. Ordinary diagnostics never reach it (an absent
                                         # device keeps the base's empty detail).
         self._sock = None
-        self._protocol = LiveProtocol()
+        self.ingress = Ingress(lambda: ([], 0), lambda: self._protocol.unfinished())
+        self._protocol = LiveProtocol(ingress=self.ingress)
         self._last_request = None
         self._streaming = False
         self.dropped = 0
@@ -187,11 +192,22 @@ class UdpLiveSource(Source):
     def _open_usb(self):
         opener = self._usb_opener
         if opener is None:
-            from gui.recv.usbnet import open_usb_udp_socket as opener
+            from gui.recv.usbnet import UsbSelection, open_usb_udp_socket
+            selection = UsbSelection(self._usb_port)
+            device = selection.device()
+            self._usb_port = selection.port
+            return open_usb_udp_socket(self.local_port, device=device)
         return opener(self.local_port)
 
+    def _address(self):
+        if self._platform == 'darwin' and self._usb_opener is None:
+            from gui.recv import usbnet
+            if os.environ.get(usbnet.USB_PORT_ENV, '').strip():
+                return None  # the OS route cannot identify a chosen physical port
+        return link_address(self.host, self.port)
+
     def ready(self):
-        if link_address(self.host, self.port) is not None:
+        if self._address() is not None:
             if self._platform == 'darwin':
                 self.net = 'ready'
             # #437: a route that recovered clears the stale reason on both fields (the window's notice and the
@@ -222,11 +238,14 @@ class UdpLiveSource(Source):
         return True
 
     def open(self):
-        address = link_address(self.host, self.port)
+        address = self._address()
         pending, self._usb_sock = self._usb_sock, None
         if address is not None:
             if pending is not None:
                 pending.close()             # the OS network is there after all: the normal socket
+            if self._platform == 'darwin' and self._usb_opener is None:
+                from gui.recv import usbnet
+                usbnet.UsbSelection(self._usb_port).check()  # a recovered route still needs a unique device
             self._sock, self.via = open_socket(address, self.host, self.port), 'udp'   # G8 F2b: no bind()
         elif pending is not None:
             try:
@@ -248,7 +267,10 @@ class UdpLiveSource(Source):
         self.restart()
 
     def restart(self):
-        self._protocol = LiveProtocol()
+        with self.ingress.lock:
+            self.ingress.step()             # an event of its own: what it throws away was still wanted until now
+            self._protocol.discard()
+            self._protocol = LiveProtocol(ingress=self.ingress)
         self._last_request = None
         self._streaming = False
 
@@ -269,7 +291,10 @@ class UdpLiveSource(Source):
                    'Firewall or another security program drops the reply')
         return 'no answer from %s:%s in %d s (%s, every second); %s' % (self.host, self.port, seconds, asked, why)
 
-    def waiting_key(self):
+    def waiting_status(self):
+        return self.waiting_key(defer_log=True)
+
+    def waiting_key(self, defer_log=False):
         """What the tab says while no picture comes (ReceiveSession._message): 'goggles_silent' after OTG_ANSWER_S
         with nothing from the goggles (written once to the run log too; the request still goes every second, so a
         late answer starts the picture by itself), 'tile_off' when the goggles confirmed the request but sent no video
@@ -279,7 +304,14 @@ class UdpLiveSource(Source):
         if self._silent():
             if not self._silent_said:
                 self._silent_said = True
-                self._log('Goggles -> PC (USB network): ' + self.silent_reason())
+                text = 'Goggles -> PC (USB network): ' + self.silent_reason()
+                if defer_log:
+                    try:
+                        runlog.post(self._log, text)
+                    except Exception:  # noqa: BLE001 - a log worker cannot block reception
+                        pass
+                else:
+                    self._log(text)
             return 'goggles_silent'
         at = self._confirmed_at
         if at is not None and self._clock() - at >= TILE_HINT_S:
@@ -311,7 +343,10 @@ class UdpLiveSource(Source):
         if data:
             self._heard = True
         before = self._protocol.dropped_units
-        result = self._protocol.accept(data)
+        with self.ingress.lock:
+            result = self._protocol.accept(data)
+            if result.video is not None:
+                self.ingress.give(*self._protocol.completed, size=len(result.video))
         self.dropped += self._protocol.dropped_units - before
         if result.confirmed:
             self.confirmed = True
@@ -378,6 +413,7 @@ class ServiceGoggles:
 
     def __init__(self, adb, env=None, flags=0):
         self._adb, self._env, self._flags = adb, env, flags
+        self.transport = getattr(adb, 'transport', None)
 
     def shell(self, cmd, timeout=30):
         return self._adb.shell(cmd, timeout=timeout)
@@ -391,12 +427,56 @@ class ServiceGoggles:
         return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 bufsize=0, env=self._env, creationflags=self._flags)
 
+    def identity(self):
+        """The (serial, transport) that pins this connection to one goggles in service mode: what the share-tile
+        duty belongs to. None when there is no adb behind this (a bare test fake)."""
+        adb = self._adb
+        if adb is None:
+            return None
+        return (getattr(adb, 'serial', None), getattr(adb, 'transport', None))
+
+
+class _Chunks(queue.Queue):
+    """The relay's output on its way to read(). `unread` also covers a chunk already taken out and not yet in the
+    buffer, so what arrived is never missing from the count: read() takes it off once it is."""
+
+    def __init__(self):
+        super().__init__()
+        self.unread = 0
+        self._count = threading.Lock()
+
+    def put(self, chunk, *args, **kwargs):
+        self.add(len(chunk) if chunk else 0)
+        super().put(chunk, *args, **kwargs)
+
+    def add(self, size):
+        with self._count:
+            self.unread += size
+
+
+class SelectionError(RuntimeError):
+    """Device choice must be resolved before trying any transport."""
+
+
+def service_ambiguity(adb):
+    """Show transport locations, never adb serials (several devices can share a serial)."""
+    locations = []
+    try:
+        for _serial, state, description in adb.devices():
+            if state == 'device':
+                location = ' '.join(t for t in description.split() if t.startswith(('usb:', 'transport_id:')))
+                locations.append(location or 'position unknown')
+    except Exception:  # noqa: BLE001 - a failed diagnostic must not undo the refusal
+        pass
+    return SelectionError('Multiple goggles in service mode. Connect only one. Service links: %s.'
+                          % (', '.join(locations) or 'positions unavailable'))
+
 
 _ADB_PATH = []
 
 
 def find_service_goggles():
-    """The goggles in this program's service mode as a ServiceGoggles, or None (no adb, none, or two Goggles 3).
+    """The goggles in this program's service mode as a ServiceGoggles, or None (no adb or none). Ambiguity refuses Start.
 
     The device is the one orchestrator/deploy_goggles3.Adb.find_goggles picks, never the first adb device: only
     `getprop ro.product.device` = e3t_zv902 counts, two Goggles 3 are refused, the launcher's --goggles choice
@@ -407,10 +487,16 @@ def find_service_goggles():
         if not _ADB_PATH:
             _ADB_PATH.append(deploy_goggles3.find_adb(log=lambda *_a, **_k: None))
         adb = deploy_goggles3.Adb(_ADB_PATH[0])
-        if not adb.find_goggles():
-            return None
+        import device_profiles
+        try:
+            if not adb.find_goggles():
+                return None
+        except device_profiles.TwoGoggles:
+            raise service_ambiguity(adb) from None
         return ServiceGoggles(adb, env=deploy_goggles3.ADB_ENV, flags=deploy_goggles3.NO_WINDOW)
-    except (Exception, SystemExit):  # noqa: BLE001 - no adb (find_adb ends with SystemExit), TwoGoggles: not ready
+    except SelectionError:
+        raise
+    except (Exception, SystemExit):  # noqa: BLE001 - no adb (find_adb ends with SystemExit)
         return None
 
 
@@ -446,7 +532,9 @@ class AdbLiveSource(Source):
     close(): the local adb process ends, the relay on the goggles ends with its stdout (never a kill by PID), the
     tile goes back (below), then REMOVE_COMMAND deletes the relay and its .tmp (a failure is a log line only).
     The share tile (gui/recv/share_switch.py): open() switches it on when it is off, close() switches it back off
-    only when open() did; on any failure the tile stays as it is (the tile-off and share-paused messages remain)."""
+    only when open() did and only on the same goggles and connection; on any failure the tile stays as it is (the
+    tile-off and share-paused messages remain), and a "this program may have left it on" is the `tile_warning` the
+    window and the Mac app keep until the user dismisses it (T5, gl-wp3-fix1)."""
 
     name = 'adb'
     via = 'adb'
@@ -459,8 +547,9 @@ class AdbLiveSource(Source):
     net = None
 
     def __init__(self, find=None, helper=None, helper_sha256=RELAY_SHA256, clock=time.monotonic,
-                 hint_s=TILE_HINT_S, switch_share=None):
+                 hint_s=TILE_HINT_S, switch_share=None, transport=None):
         self._find = find
+        self._transport = transport
         # None: the tile is switched for the goggles this program finds itself (no `find` given); True/False: tests.
         self._switch_share = (find is None) if switch_share is None else bool(switch_share)
         self._share = None
@@ -473,19 +562,34 @@ class AdbLiveSource(Source):
         self._chunks = None
         self._reader = None
         self._buffer = bytearray()
-        self._units = deque()
+        self._units = deque()           # (unit, (first, last, passed) positions)
         self._protocol = None
+        self.ingress = Ingress(self._still_waiting, lambda: self._protocol.unfinished() if self._protocol else ())
         self._confirmed_at = None
         self._had_video = False
         self.dropped = 0
         self.confirmed = False
         self.copied = False             # open() copied the relay to the goggles (it was missing or other bytes)
         self._placed = False            # open() reached the relay file on the goggles: close() removes it
+        self._lost = False              # the relay pipe ended (the adb link was lost) since the last open()
+        self.tile_warn_seq = 0
+        self._tile_incidents = deque()
+        self._latest_tile = (0, '')
+        self._warn_lock = threading.Lock()
 
     def ready(self):
         find = self._find or find_service_goggles
         try:
             self._adb = find()
+            if self._adb is not None:
+                current = getattr(self._adb, 'transport', None)
+                if self._transport and current != self._transport:
+                    raise SelectionError('Service transport %s was selected, now %s. Choose again.'
+                                         % (self._transport, current or 'unknown'))
+                self._transport = current
+        except SelectionError:
+            self._adb = None
+            raise
         except Exception:  # noqa: BLE001 - an adb that fails to answer: not ready, asked again
             self._adb = None
         return self._adb is not None
@@ -508,12 +612,16 @@ class AdbLiveSource(Source):
         helper = self._helper or relay_path()
         self._relay_bytes_ok(helper)
         self._placed = True             # from here on close() removes the relay from the goggles
+        self._lost = False
         try:
             self._place(adb, helper)
             self._had_video = False
             if self._switch_share:
-                if self._share is None:
-                    self._share = ShareSwitch(adb)
+                if self._share is None or self._share._goggles is not adb:
+                    old = self._share
+                    if old is not None and old.switched:     # a different goggles/connection: never carry the duty
+                        old.abandon()
+                    self._share = ShareSwitch(adb, warn=self._tile_warn)
                 self._share.switch_on()
             self.restart()
         except Exception:
@@ -543,19 +651,49 @@ class AdbLiveSource(Source):
             raise OSError(str(error)) from None
 
     def _share_back(self):
-        if self._share is not None:
-            self._share.switch_back()
+        share = self._share
+        if share is None:
+            return
+        if self._lost:
+            share.abandon()             # the link was lost: no tile command (T2), the warning instead (T5)
+        else:
+            share.switch_back()
+
+    def _tile_warn(self, text):
+        """Number a warning once, even when several incidents have identical text."""
+        with self._warn_lock:
+            self.tile_warn_seq += 1
+            self._latest_tile = (self.tile_warn_seq, text)
+            self._tile_incidents.append(self._latest_tile)
+
+    @property
+    def tile_warning(self):
+        """The first warning still waiting to be handed to the window or helper."""
+        with self._warn_lock:
+            return self._tile_incidents[0][1] if self._tile_incidents else ''
+
+    def tile_status(self):
+        """The latest reason and its own number, read together for repeated helper snapshots."""
+        with self._warn_lock:
+            return self._latest_tile
+
+    def take_tile_warnings(self, through=None):
+        """One consumer per source. Transfer each pending warning once, in order."""
+        pending = []
+        with self._warn_lock:
+            while self._tile_incidents and (through is None or self._tile_incidents[0][0] <= through):
+                pending.append(self._tile_incidents.popleft())
+        return pending
 
     def _start(self):
         proc = self._adb.exec_out(RELAY_COMMAND)
-        chunks = queue.Queue()
+        chunks = _Chunks()
         reader = threading.Thread(target=self._read_pipe, args=(proc.stdout, chunks), name='recv-adb-relay',
                                   daemon=True)
         self._proc, self._chunks, self._reader = proc, chunks, reader
         reader.start()
 
-    @staticmethod
-    def _read_pipe(pipe, chunks):
+    def _read_pipe(self, pipe, chunks):
         try:
             while True:
                 data = pipe.read(65536)
@@ -565,20 +703,39 @@ class AdbLiveSource(Source):
         except (OSError, ValueError):
             pass
         finally:
+            # Stop can precede the next read of this EOF. A reader that we deliberately
+            # stopped for restart or teardown has already been detached by _stop_relay.
+            if self._reader is threading.current_thread():
+                self._lost = True
             chunks.put(None)
 
     def restart(self):
         """A new relay (a new session on the goggles: a session that starts DJI's encoder gets an IDR first)."""
         self._stop_relay()
-        self._buffer = bytearray()
-        self._units.clear()
-        self._protocol = None
+        with self.ingress.lock:
+            now = self.ingress.step()       # an event of its own: what it throws away was still wanted until now
+            for _unit, (first, last, _passed) in self._units:
+                self.ingress.lose(Lost('queued', first, last, now, 1, 1))
+            if self._protocol is not None:
+                self._protocol.discard()
+            self.ingress.discard(self._unread())
+            self._buffer = bytearray()
+            self._chunks = _Chunks()        # nothing to read, also if the new relay does not start
+            self._units.clear()
+            self._protocol = None
         self._confirmed_at = None
         self._start()
 
+    def _unread(self):
+        return len(self._buffer) + (self._chunks.unread if self._chunks is not None else 0)
+
+    def _still_waiting(self):
+        """For self.ingress, under its lock: what arrived and was not given out."""
+        return [at[:2] for _unit, at in self._units], self._unread()
+
     def _accept(self, datagram):
         if self._protocol is None:
-            self._protocol = LiveProtocol(session=struct.unpack_from('<H', datagram, 2)[0])
+            self._protocol = LiveProtocol(session=struct.unpack_from('<H', datagram, 2)[0], ingress=self.ingress)
         before = self._protocol.dropped_units
         result = self._protocol.accept(datagram)
         self.dropped += self._protocol.dropped_units - before
@@ -586,28 +743,39 @@ class AdbLiveSource(Source):
             self.confirmed, self._confirmed_at = True, self._clock()
         if result.video is not None:
             self._had_video = True
-            self._units.append(result.video)
+            self._units.append((result.video, self._protocol.completed))
+
+    def _next_unit(self):
+        with self.ingress.lock:
+            if not self._units:
+                return None
+            unit, at = self._units.popleft()
+            self.ingress.give(*at, size=len(unit))
+            return unit
 
     def read(self):
         if self._proc is None:
             raise OSError('the relay is not running')
         if self._units:
-            return self._units.popleft()
+            return self._next_unit()
         try:
             chunk = self._chunks.get(timeout=0.25)
         except queue.Empty:
             return None
         if chunk is None:
+            self._lost = True
             raise OSError('the relay on the goggles ended (adb exec-out closed)')
-        self._buffer += chunk
-        try:
-            datagrams, used = split_datagrams(self._buffer)
-        except ValueError as error:
-            raise OSError(str(error)) from None
-        del self._buffer[:used]
-        for datagram in datagrams:
-            self._accept(datagram)
-        return self._units.popleft() if self._units else None
+        with self.ingress.lock:
+            self._buffer += chunk
+            self._chunks.add(-len(chunk))
+            try:
+                datagrams, used = split_datagrams(self._buffer)
+            except ValueError as error:
+                raise OSError(str(error)) from None
+            del self._buffer[:used]
+            for datagram in datagrams:
+                self._accept(datagram)
+            return self._next_unit()
 
     def waiting_key(self):
         """'tile_off' when the goggles confirmed this session but sent no video for TILE_HINT_S since this source
@@ -629,7 +797,7 @@ class AdbLiveSource(Source):
                 proc.kill()
             except Exception:  # noqa: BLE001
                 pass
-        if reader is not None:
+        if reader is not None and reader.ident is not None:
             reader.join(1.0)            # the pipe ends with the process; then it is closed here
         try:
             proc.stdout.close()

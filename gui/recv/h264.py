@@ -54,6 +54,53 @@ def pictures(unit):
     return count
 
 
+class RecordingHeader:
+    """Check the first slice's settings in receive order. No decoder or playback claim.
+
+    Like pictures(), work on Annex-B units. An unreadable start stays unconfirmed
+    even if another picture arrives later with its own settings.
+    """
+
+    def __init__(self):
+        self._sizes = set()
+        self._pps = {}
+        self.usable = None
+
+    def observe(self, unit):
+        if self.usable is not None:
+            return
+        for nal in nal_units(unit):
+            kind = nal[0] & 31
+            if kind not in (NAL_SPS, NAL_PPS, NAL_SLICE, NAL_IDR):
+                continue
+            try:
+                bits = _Bits(_rbsp(nal[1:33]))
+                if nal[0] & 0x80:
+                    raise ValueError('forbidden bit')
+                if kind == NAL_SPS:
+                    bits.u(24)
+                    seq = bits.ue()
+                    if seq > 31 or not sps_size(nal):
+                        raise ValueError('unreadable SPS')
+                    self._sizes.add(seq)
+                elif kind == NAL_PPS:
+                    pic, seq = bits.ue(), bits.ue()
+                    if pic > 255 or seq > 31 or len(nal) < 4:
+                        raise ValueError('unreadable PPS')
+                    self._pps[pic] = seq
+                else:
+                    first, coding, pic = bits.ue(), bits.ue(), bits.ue()
+                    self.usable = first == 0 and coding <= 9 and self._pps.get(pic) in self._sizes
+                    return
+            except (IndexError, ValueError):
+                if kind in (NAL_SLICE, NAL_IDR):
+                    self.usable = False
+                    return
+                # A replacement parameter set could invalidate an earlier one.
+                self._sizes.clear()
+                self._pps.clear()
+
+
 def has_sps(unit):
     """True when these bytes carry a sequence parameter set (a point where a decoder or a file can start)."""
     return any(nal[0] & 0x1f == NAL_SPS for nal in nal_units(unit))
@@ -149,15 +196,31 @@ def _rbsp(payload):
     return bytes(out)
 
 
+def has_b_slice(unit):
+    """The timed Screen Cast copy supports pictures already in presentation order."""
+    for nal in nal_units(unit):
+        if nal[0] & 31 in (NAL_SLICE, NAL_IDR):
+            bits = _Bits(_rbsp(nal[1:32]))
+            bits.ue()  # first_mb_in_slice
+            if bits.ue() % 5 == 1:
+                return True
+    return False
+
+
 def sps_size(nal):
     """(width, height) in pixels of an SPS NAL unit (header byte first), cropping applied; None if unreadable."""
+    settings = _sps(nal)
+    return settings[0] if settings else None
+
+
+def _sps(nal):
     if not nal or nal[0] & 0x1f != NAL_SPS:
         return None
     try:
         b = _Bits(_rbsp(nal[1:]))
         profile = b.u(8)
         b.u(16)                             # constraint flags, level
-        b.ue()                              # seq_parameter_set_id
+        seq = b.ue()
         chroma, separate = 1, 0
         if profile in _HIGH_PROFILES:
             chroma = b.ue()
@@ -174,7 +237,7 @@ def sps_size(nal):
                             if nxt:
                                 nxt = (last + b.se() + 256) % 256
                             last = nxt or last
-        b.ue()                              # log2_max_frame_num_minus4
+        frame_bits = 4 + b.ue()
         poc = b.ue()
         if poc == 0:
             b.ue()
@@ -185,7 +248,7 @@ def sps_size(nal):
             for _ in range(b.ue()):
                 b.se()
         b.ue()                              # max_num_ref_frames
-        b.u(1)                              # gaps_in_frame_num_value_allowed_flag
+        gaps = b.u(1)
         width = (b.ue() + 1) * 16
         map_units = b.ue() + 1
         frame_only = b.u(1)
@@ -206,7 +269,63 @@ def sps_size(nal):
         return None
     if width <= 0 or height <= 0:
         return None
-    return width, height
+    if separate or not frame_only or gaps or frame_bits > 16:
+        frame_bits = None
+    return (width, height), seq, frame_bits
+
+
+class FrameNumbers:
+    """Observe reference-picture numbering within one recording.
+
+    Only progressive pictures with forbidden gaps and a known PPS/SPS pair
+    qualify. A jump is a discontinuity, not a count of lost pictures. A whole
+    modulus can disappear without any jump. Never use continuity as proof.
+    """
+
+    def __init__(self):
+        self._sets = {}
+        self._pps = {}
+        self._last = None
+
+    def jumps(self, unit):
+        for nal in nal_units(unit):
+            kind = nal[0] & 31
+            if kind not in (NAL_SPS, NAL_PPS, NAL_SLICE, NAL_IDR):
+                continue
+            try:
+                bits = _Bits(_rbsp(nal[1:33]))
+                if nal[0] & 0x80:
+                    raise ValueError('forbidden bit')
+                if kind == NAL_SPS:
+                    settings = _sps(nal)
+                    if not settings or settings[1] > 31:
+                        raise ValueError('unreadable SPS')
+                    _, seq, width = settings
+                    self._sets[seq] = width
+                    self._last = None
+                elif kind == NAL_PPS:
+                    pic, seq = bits.ue(), bits.ue()
+                    if pic > 255 or seq > 31:
+                        raise ValueError('unreadable PPS')
+                    self._pps[pic] = seq
+                elif bits.ue() == 0:  # first_mb_in_slice, once per picture
+                    coding, pic = bits.ue(), bits.ue()
+                    seq = self._pps.get(pic)
+                    width = self._sets.get(seq)
+                    if not width or not nal[0] & 0x60 or coding not in (0, 2, 5, 7):
+                        self._last = None
+                        continue
+                    number = bits.u(width)
+                    if kind != NAL_IDR and self._last and self._last[0] == seq:
+                        before = self._last[1]
+                        if number != (before + 1) % (1 << width):
+                            yield before, number, 1 << width
+                    self._last = seq, number
+            except (IndexError, ValueError):
+                self._last = None
+                if kind in (NAL_SPS, NAL_PPS):
+                    self._sets.clear()
+                    self._pps.clear()
 
 
 def unit_size(unit):

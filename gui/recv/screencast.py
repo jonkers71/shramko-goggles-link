@@ -23,6 +23,7 @@ import struct
 import time
 from collections import deque
 
+from gui.recv.ingress import Ingress, Lost
 from gui.recv.source import Source
 
 VERSION = 5
@@ -106,12 +107,15 @@ class Reader:
         """[(kind, fields)]: ('info', {version, nonce, w, h, fps, pixfmt}), ('frame', {pts_us, seq, data}),
         ('pong', {pc_us, device_us}), ('stat', {device_us, ...STAT_FIELDS}), ('done', {reason}).
         ScreencastRefused on a record length the format does not allow."""
+        return list(self.records(data))
+
+    def records(self, data):
+        """Deliver each record before parsing the next. A bad length cannot erase earlier frames."""
         self.buf.extend(data)
         if not self.synced:
             self.synced = self._sync()
             if not self.synced:
-                return []
-        out = []
+                return
         while len(self.buf) >= 8:
             n = _LEN.unpack_from(self.buf, 0)[0]
             if n < 4 or n > RECORD_MAX:
@@ -123,18 +127,17 @@ class Reader:
             del self.buf[:4 + n]
             if tag == b'INFO' and len(body) >= INFO_BODY:
                 v = struct.unpack_from('>6I', body)
-                out.append(('info', dict(zip(('version', 'nonce', 'w', 'h', 'fps', 'pixfmt'), v))))
+                yield ('info', dict(zip(('version', 'nonce', 'w', 'h', 'fps', 'pixfmt'), v)))
             elif tag == b'FRAM' and len(body) >= FRAM_HEAD:
                 pts, seq = struct.unpack_from('>QI', body)
-                out.append(('frame', {'pts_us': pts, 'seq': seq, 'data': body[FRAM_HEAD:]}))
+                yield ('frame', {'pts_us': pts, 'seq': seq, 'data': body[FRAM_HEAD:]})
             elif tag == b'PONG' and len(body) >= 16:
-                out.append(('pong', dict(zip(('pc_us', 'device_us'), struct.unpack_from('>QQ', body)))))
+                yield ('pong', dict(zip(('pc_us', 'device_us'), struct.unpack_from('>QQ', body))))
             elif tag == b'STAT' and len(body) >= STAT_BODY:
                 v = struct.unpack_from('>Q11I', body)
-                out.append(('stat', dict(zip(('device_us',) + STAT_FIELDS, v))))
+                yield ('stat', dict(zip(('device_us',) + STAT_FIELDS, v)))
             elif tag == b'DONE':
-                out.append(('done', {'reason': body.decode('utf-8', 'replace').strip()}))
-        return out
+                yield ('done', {'reason': body.decode('utf-8', 'replace').strip()})
 
 
 # ---------------------------------------------------------------------------------------------
@@ -212,6 +215,7 @@ class ScreencastSource(Source):
         self._device = None
         self._tcp = None
         self._pipe = None
+        self.ingress = Ingress(self._still_waiting)
         self._reset()
 
     def _reset(self):
@@ -221,7 +225,8 @@ class ScreencastSource(Source):
         self.skipped = 0
         self.pid = None
         self.got_frame = False
-        self._pending = deque()
+        self._pending = deque()             # (access unit, its position, pts_us)
+        self._sequence = None
         self._reader = None
         self._info_by = self._frame_by = None
         self._heard = self._last_ping = None
@@ -248,7 +253,12 @@ class ScreencastSource(Source):
 
     def open(self):
         tg_usb = _tg()[0]
-        self._reset()
+        with self.ingress.lock:
+            now = self.ingress.step()       # an event of its own: what it throws away was still wanted until now
+            for _unit, at, _pts in self._pending:
+                self.ingress.lose(Lost('queued', at, at, now, 1, 1))
+            self.ingress.discard(self._still_waiting()[1])
+            self._reset()
         if self._tcp:
             pipe = tg_usb.TcpPipe(*self._tcp, what='Screen Cast bridge')
             pipe.open()
@@ -309,7 +319,7 @@ class ScreencastSource(Source):
         if pipe is None:
             raise OSError('the link is not open')
         if self._pending:
-            return self._pending.popleft()
+            return self._next_unit()
         now = self._clock()
         self._check(now)
         if now - self._last_ping >= PING_S:
@@ -319,13 +329,26 @@ class ScreencastSource(Source):
         now = self._clock()
         if data:
             self._heard = now
-            for kind, rec in self._reader.feed(data):
-                self._on(kind, rec, now)
-            self.skipped = self._reader.skipped
+            with self.ingress.lock:
+                for kind, rec in self._reader.records(data):
+                    self._on(kind, rec, now)
+                self.skipped = self._reader.skipped
         if self._pending:
-            return self._pending.popleft()
+            return self._next_unit()
         self._check(now)
         return None
+
+    def _next_unit(self):
+        with self.ingress.lock:
+            if not self._pending:
+                return None
+            unit, at, pts = self._pending.popleft()
+            self.ingress.give(at, at, size=len(unit), pts=pts)
+            return unit
+
+    def _still_waiting(self):
+        """For self.ingress, under its lock: what arrived and was not given out."""
+        return [(at, at) for _unit, at, _pts in self._pending], len(self._reader.buf) if self._reader else 0
 
     def _on(self, kind, rec, now):
         if kind == 'info':
@@ -336,11 +359,16 @@ class ScreencastSource(Source):
                 self._frame_by = now + FIRST_FRAME_S
             self.info = rec
         elif kind == 'frame':
+            at = self.ingress.step()
+            before, self._sequence = self._sequence, rec['seq']
+            if before is not None and rec['seq'] != (before + 1) & 0xFFFFFFFF:
+                self.ingress.sequence_break(before, rec['seq'])
             if rec['data']:
                 self.got_frame = True
-                self._pending.append(rec['data'])
+                self._pending.append((rec['data'], at, rec['pts_us']))
         elif kind == 'stat':
             self.stat = rec
+            self.ingress.stat(rec)
             self.dropped += rec['dropped']
         elif kind == 'done':
             reason = rec['reason'] or 'no reason given'

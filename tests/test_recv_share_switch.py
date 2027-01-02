@@ -78,6 +78,9 @@ class FakeGoggles(src.ServiceGoggles):
     def exec_out(self, cmd):
         raise AssertionError('the relay start is faked in these tests')
 
+    def identity(self):
+        return 'fake', '1'
+
     def share_calls(self):
         return [c for c, _t in self.calls if 'test_binder' in c]
 
@@ -173,10 +176,10 @@ def test_off_is_switched_on_at_start_and_back_off_at_stop(tmp_path, log, started
     assert goggles.state == 1 and started == [1]
     source.close()
     assert goggles.share_calls() == [ss.MENU_COMMAND, ss.READ_COMMAND, ss.ON_COMMAND, ss.READ_COMMAND,
-                                     ss.MENU_COMMAND, ss.OFF_COMMAND]
+                                     ss.MENU_COMMAND, ss.OFF_COMMAND, ss.READ_COMMAND]
     assert goggles.state == 0
     source.close()                                  # a second close sends nothing more
-    assert len(goggles.share_calls()) == 6
+    assert len(goggles.share_calls()) == 7
     assert log == ['share tile: switched on by this program (it was off)', 'share tile: switched back off']
 
 
@@ -213,7 +216,8 @@ def test_set_refused_in_album_playback_is_logged_and_not_undone(tmp_path, log, s
     source = adb_source(tmp_path, goggles)
     run(source)
     source.close()
-    assert goggles.share_calls() == [ss.MENU_COMMAND, ss.READ_COMMAND, ss.ON_COMMAND]
+    # gl-wp3-fix1: the re-read after a refused ON - it is what lets a refusal that reads off stay without a warning
+    assert goggles.share_calls() == [ss.MENU_COMMAND, ss.READ_COMMAND, ss.ON_COMMAND, ss.READ_COMMAND]
     assert goggles.state == 0
     assert len(log) == 1 and 'refused' in log[0] and 'workmode is not started' in log[0]
 
@@ -237,7 +241,7 @@ def test_a_failed_relay_start_switches_the_tile_back(tmp_path, log, monkeypatch)
     assert source.ready()
     with pytest.raises(OSError):
         source.open()
-    assert goggles.share_calls()[-1] == ss.OFF_COMMAND and goggles.state == 0
+    assert goggles.share_calls()[-2:] == [ss.OFF_COMMAND, ss.READ_COMMAND] and goggles.state == 0
 
 
 def test_only_the_program_own_goggles_lookup_switches_by_default(tmp_path, started):
@@ -270,7 +274,7 @@ def test_the_real_menu_lets_items_9_and_8_through(log):
     assert switch.switch_on() is True and goggles.state == 1
     switch.switch_back()
     assert goggles.share_calls() == [ss.MENU_COMMAND, ss.READ_COMMAND, ss.ON_COMMAND, ss.READ_COMMAND,
-                                     ss.MENU_COMMAND, ss.OFF_COMMAND]
+                                     ss.MENU_COMMAND, ss.OFF_COMMAND, ss.READ_COMMAND]
     assert goggles.state == 0
 
 
@@ -307,5 +311,5 @@ def test_the_relay_file_is_removed_after_the_tile_went_back(tmp_path, log, start
     source = adb_source(tmp_path, goggles)
     run(source)
     source.close()
-    assert [c for c, _t in goggles.calls][-2:] == [
-        ss.OFF_COMMAND, 'rm -f /data/local/tmp/ggl_lvrelay /data/local/tmp/ggl_lvrelay.tmp']
+    assert [c for c, _t in goggles.calls][-3:] == [
+        ss.OFF_COMMAND, ss.READ_COMMAND, 'rm -f /data/local/tmp/ggl_lvrelay /data/local/tmp/ggl_lvrelay.tmp']
