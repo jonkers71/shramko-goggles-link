@@ -11,6 +11,8 @@ With the goggles on *OTG Wired Connection to Computer* they appear as a RNDIS ne
     source         where the units come from: the Source interface and the UDP liveview source
     preview        ffmpeg decodes the units to MJPEG for the window (/recv/live.mjpg), never waited for
     record         the raw .h264 while recording, remuxed by copy to .mp4 on stop
+    rawwriter      one writer thread per recording: the disk is never waited on; the unwritten backlog is
+                   bounded and counted process-wide (slow or stuck storage)
     session        ReceiveSession: the background receiver, its phases and stats
     netsetup       the goggles' network adapter on Windows: its state and the one elevated setup step
     api            ReceiveApi, the window's `receive` namespace (gui/jsapi.py ReceiveApi is the contract)

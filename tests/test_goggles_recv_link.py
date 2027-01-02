@@ -1,6 +1,5 @@
 """tools/goggles-recv/recv.py when the link is not perfect: no goggles network, nothing listening yet, a picture
 that stops, a busy port, a full disk. Everything runs against a fake goggles on 127.0.0.1; no goggles, no USB."""
-import io
 import socket
 import struct
 import threading
@@ -9,9 +8,10 @@ import pytest
 
 import recv
 from live_protocol import LiveProtocol
+from test_recv_ingress import IDR
 
 SESSION = 0xdd3a
-PICTURE = bytes([0, 0, 0, 1, 0x65, 0x88]) + bytes(range(1, 40))
+PICTURE = IDR + bytes(range(1, 40))
 SECOND = bytes([0, 0, 0, 1, 0x41, 0x9a]) + bytes(range(1, 60))
 
 
@@ -89,9 +89,12 @@ def test_nothing_leaves_through_another_network(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('duration, timeout', [(0.6, 5.0), (None, 0.6)])
-def test_no_picture_is_a_failure_and_leaves_no_empty_file(tmp_path, goggles, duration, timeout):
+def test_no_picture_is_a_failure_and_names_the_retained_empty_file(tmp_path, goggles, duration, timeout, capsys):
     assert run(goggles().port, tmp_path / 'a.h264', duration=duration, timeout=timeout) == 1
-    assert list(tmp_path.iterdir()) == []
+    path = tmp_path / 'a.h264'
+    assert list(tmp_path.iterdir()) == [path] and path.read_bytes() == b''
+    output = capsys.readouterr().out
+    assert 'Raw recorded' not in output and 'Check the empty recording path: %s' % path in output
 
 
 def test_an_earlier_recording_is_never_overwritten(tmp_path, goggles):
@@ -135,10 +138,18 @@ def test_a_port_somebody_else_holds_is_refused(tmp_path, goggles, capsys):
 
 
 def test_a_full_disk_stops_the_recording_with_a_sentence(tmp_path, goggles, monkeypatch, capsys):
-    class Full(io.BytesIO):
+    opener = recv.Path.open
+
+    class Full:
+        def __init__(self, file):
+            self.file = file
+
+        def __getattr__(self, name):
+            return getattr(self.file, name)
+
         def write(self, data):
             raise OSError(28, 'No space left on device')
-    monkeypatch.setattr(recv.Path, 'open', lambda self, *a, **k: Full())
+    monkeypatch.setattr(recv.Path, 'open', lambda self, *a, **k: Full(opener(self, *a, **k)))
     assert run(goggles(PICTURE).port, tmp_path / 'a.h264') == 1
     assert 'No space left on device' in capsys.readouterr().out
 
@@ -169,3 +180,12 @@ def test_the_ffmpeg_line_carries_the_measured_rate(tmp_path, goggles, capsys, mo
     monkeypatch.setattr(recv._Recorder, 'rate', lambda self: 59.94)
     assert run(goggles(PICTURE).port, tmp_path / 'a.h264') == 0
     assert '-r 59.94 -i "%s"' % (tmp_path / 'a.h264') in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('record', [True, False])
+def test_an_empty_unit_does_not_end_the_startup_timeout(tmp_path, goggles, capsys, record):
+    out = tmp_path / 'empty.h264'
+    code = recv.record_live('127.0.0.1', goggles(b'').port, 0, out if record else None, 1.2, .5)
+    assert code == 1 and 'No liveview' in capsys.readouterr().out
+    if record:
+        assert out.read_bytes() == b''

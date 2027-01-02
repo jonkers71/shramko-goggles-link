@@ -71,6 +71,44 @@ struct ReceiveStreamTests {
         #expect(status.dropped == 1 && status.pipeDropped == 2)
     }
 
+    @Test("Das Ergebnis jeder Aufnahme des Laufs kommt in der Statuszeile an")
+    func parsesRecordingOutcomes() throws {
+        let line = #"{"v":1,"event":"receive","phase":"idle","message":"record_incomplete","#
+            + #""detail":"the units with pictures 4 and 5 never arrived File: /Users/x/a.h264","#
+            + #""recordings":[{"result":"incomplete","file":"/Users/x/a.h264","detail":"never whole"},"#
+            + #"{"result":"saved","file":"/Users/x/b.h264","detail":"ffmpeg was not found"}]}"#
+
+        guard case .status(let status) = ReceiveLine.parse(line: line) else {
+            Issue.record("not a status line")
+            return
+        }
+        #expect(status.recordings.count == 2)
+        #expect(status.recordings.map(\.result) == ["incomplete", "saved"])  // Reihenfolge, unvollständig ≠
+        #expect(status.recordings[0].file == "/Users/x/a.h264")              // fehlgeschlagen, eine spätere
+        #expect(status.recordings[0].detail == "never whole")                // gespeicherte verdeckt sie nicht
+        #expect(status.hasRecordOutcome)
+    }
+
+    @Test("Ohne Ergebnisliste bleibt sie leer")
+    func statusWithoutRecordings() {
+        guard case .status(let status) = ReceiveLine.parse(line: #"{"v":1,"event":"receive","phase":"live"}"#) else {
+            Issue.record("not a status line")
+            return
+        }
+        #expect(status.recordings.isEmpty)
+        #expect(!status.hasRecordOutcome)
+    }
+
+    @Test("Die speziellen Aufnahme-Meldungen sind dem Ende des Helfers gegenüber eigenständig",
+          arguments: ["record_failed", "record_refused", "record_incomplete"])
+    func recordOutcomeMessages(message: String) {
+        var status = ReceiveStatus()
+        status.message = message
+        #expect(status.hasRecordOutcome)        // das Modell behält sie bei einem Exit-Code ≠ 0
+        status.message = "saved"
+        #expect(!status.hasRecordOutcome)
+    }
+
     @Test("Ohne Messwerte bleiben die Zahlen leer")
     func statusWithoutNumbers() {
         let line = #"{"v":1,"event":"receive","phase":"waiting_link","message":"no_adapter","detail":"","#

@@ -232,9 +232,7 @@ def test_records_the_liveview_end_to_end_over_a_fake_goggles(tmp_path):
     from recv import record_live
 
     # Bytes standing in for the H.264 Annex-B the real goggles would stream.
-    stream = (bytes([0, 0, 0, 1, 0x67, 0xAA, 0x42]) +
-              bytes([0, 0, 0, 1, 0x68, 0xCE, 0x38]) +
-              bytes([0, 0, 0, 1, 0x65]) + bytes(range(40)))
+    stream = STREAM
 
     # The fake goggles is bound before the receiver starts, so it is always listening.
     goggles = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -268,9 +266,9 @@ def test_records_the_liveview_end_to_end_over_a_fake_goggles(tmp_path):
 
 # --- #280: every unit also goes to a network stream (tools/goggles-recv/stream_sink.py) ---
 
-STREAM = (bytes([0, 0, 0, 1, 0x67, 0xAA, 0x42]) +
-          bytes([0, 0, 0, 1, 0x68, 0xCE, 0x38]) +
-          bytes([0, 0, 0, 1, 0x65]) + bytes(range(40)))
+# The high bit after the NAL header marks a picture start (first_mb_in_slice = 0).
+PREFIX = bytes.fromhex('000000016742c01fda014016e9 0000000168ce3c80 0000000165')
+STREAM = PREFIX + bytes.fromhex('88840010') + bytes(range(40))
 
 
 def _record_from_fake_goggles(tmp_path, streams, units=(STREAM,), record=True):
@@ -334,6 +332,16 @@ def test_one_receive_loop_feeds_both_the_file_and_the_stream(tmp_path):
     assert out.read_bytes() == b''.join(units)
     assert b''.join(sink.got) == out.read_bytes()     # the same units, in the same order
     assert sink.closed
+
+
+def test_no_picture_start_keeps_the_file_and_feeds_the_stream(tmp_path, capsys):
+    sink = _FakeSink()
+    unit = PREFIX + bytes(range(40))
+    code, out = _record_from_fake_goggles(tmp_path, [sink], [unit])
+    assert code == 1 and out.read_bytes() == unit
+    assert sink.got == [unit] and sink.closed
+    text = capsys.readouterr().out
+    assert 'No picture' in text and str(out) in text and 'Raw recorded' not in text
 
 
 def test_a_stream_that_stops_does_not_stop_the_recording(tmp_path):

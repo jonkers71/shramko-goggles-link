@@ -10,6 +10,7 @@ import queue
 import re
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -27,7 +28,8 @@ sys.path.insert(0, str(REPO))
 import gl_events  # noqa: E402
 import gl_receive  # noqa: E402
 import gl_session  # noqa: E402
-from gui.recv import h264, share_switch  # noqa: E402
+from gui.recv import h264, loss, rawwriter, share_switch  # noqa: E402
+from gui.recv import record as record_mod  # noqa: E402
 from gui.recv import usbnet  # noqa: E402
 from gui.recv.live_protocol import LiveProtocol  # noqa: E402
 from gui.recv.session import ReceiveSession  # noqa: E402
@@ -80,9 +82,11 @@ def make_units(count=75, key_every=10):
     units = []
     for n in range(count):
         if n % key_every == 0:
-            units.append(sps_1920x1080() + START + b'\x68\xce\x38\x80' + START + b'\x65\x88' + payload(n, 3000))
+            units.append(sps_1920x1080() + START + b'\x68\xce\x38\x80' + START + b'\x65\x88\x84' + payload(n, 2999))
         else:
-            units.append(START + b'\x41\x9a' + payload(n, 1500))
+            # First macroblock, P slice, PPS 0, four-bit frame_num since the last IDR.
+            frame = (n % key_every) & 15
+            units.append(START + bytes((0x41, 0xe1 | (frame << 1))) + payload(n, 1500))
     return units
 
 
@@ -254,12 +258,14 @@ class Receiving(unittest.TestCase):
         self.assertFalse(last['recording'])
 
     def test_recording_is_a_copy_of_the_stream(self):
-        units = make_units()
+        units = make_units(key_every=1)
         run = Run(units, self.tmp.name, record=True, ffmpeg=None)
         run.wait_until_sent()
         run.stop()
         final = events_of(run.err, 'receive')[-1]
-        self.assertEqual(final['message'], 'saved')
+        self.assertEqual(final['message'], 'record_unknown')
+        self.assertEqual(run.code, gl_receive.EXIT_PROBLEM)
+        self.assertEqual([r['result'] for r in final['recordings']], ['unknown'])
         path = Path(final['record_file'])
         self.assertEqual(path.parent, Path(self.tmp.name))
         self.assertEqual(path.suffix, '.h264')                   # no ffmpeg: the raw stream stays, never re-encoded
@@ -267,6 +273,676 @@ class Receiving(unittest.TestCase):
         self.assertTrue(h264.has_sps(data[:200]))                # starts where a player can start
         self.assertIn(data, b''.join(units))                     # the same bytes the goggles sent
         self.assertGreater(len(data), len(b''.join(units)) // 2)
+
+
+# -- the run's recording outcomes and its exit code (the Mac route) ---------
+# Everything SIMULATED: the goggles are FakeLink, the disk is SimFile/SimDiskFile behind io.open (only write-opens
+# of *.h264 in the run's folder); no real slow disk, no FFmpeg, no USB. No test may hang: gates open by watchdog
+# and by the rig's cleanup, every join and wait is bounded.
+
+WATCHDOG_S = 60.0
+CHUNK = 8192
+REAL_OPEN = io.open
+
+
+def receive_events(err):
+    """The complete `receive` lines in the helper's stderr so far (a half-written last line is passed by)."""
+    out = []
+    for raw in err.getvalue().splitlines():
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            continue
+        if event.get('event') == 'receive':
+            out.append(event)
+    return out
+
+
+def wait_event(check, timeout=20, poll=0.02):
+    """The first truthy value of check() within `timeout`, else the last (falsy) one."""
+    end = time.monotonic() + timeout
+    value = check()
+    while not value and time.monotonic() < end:
+        time.sleep(poll)
+        value = check()
+    return value
+
+
+class SimDiskFile:
+    """A write-mode binary file on the stand-in disk (what Path.open('xb') hands the recording), buffering like
+    a real file: its chunk writes and flushes wait on the disk's write_gate (a disk that never answers) and
+    fail while the disk's fail_writes is on (a disk error)."""
+
+    def __init__(self, disk, path, mode):
+        self.disk = disk
+        self.path = str(path)
+        self._real = REAL_OPEN(path, mode)
+        self.pending = bytearray()
+        self.closed = False
+
+    def fileno(self):
+        return self._real.fileno()
+
+    def _wait_disk(self):
+        if self.disk.write_gate.is_set():
+            return
+        self.disk.write_entered.set()           # proof a thread really is waiting on the disk
+        while not self.disk.write_gate.wait(0.05):
+            pass
+
+    def _chunk(self, payload):
+        self._wait_disk()
+        if self.disk.fail_writes:
+            raise OSError(28, 'No space left on device (simulated)')
+        if payload:
+            self._real.write(payload)
+
+    def write(self, data):
+        data = bytes(data)
+        if not data:
+            return 0
+        self.pending += data
+        while len(self.pending) >= CHUNK:
+            self._chunk(bytes(self.pending[:CHUNK]))
+            del self.pending[:CHUNK]
+        return len(data)
+
+    def flush(self):
+        self._wait_disk()
+        while self.pending:
+            self._chunk(bytes(self.pending[:CHUNK]))
+            del self.pending[:CHUNK]
+        self._real.flush()
+
+    def close(self):
+        if self.closed:
+            return
+        try:
+            self.flush()
+        finally:
+            self._real.close()
+            self.closed = True
+
+
+class SimDisk:
+    """The stand-in disk of one test: create can fail `create_errors` times in a row (a Record whose file is
+    not creatable), or block on create_gate (a disk that never answers -- create_entered proves a thread is
+    waiting at the gate); chunk writes and flushes of a recording block on write_gate (write_entered proves
+    the wait) and fail while fail_writes is on (the write error)."""
+
+    def __init__(self, folder):
+        self.folder = str(folder)
+        self.fail_writes = False
+        self.files = []
+        self.create_errors = 0
+        self.create_gate = threading.Event()
+        self.create_gate.set()
+        self.create_entered = threading.Event()
+        self.write_gate = threading.Event()     # cleared: every chunk write and flush of a recording waits
+        self.write_gate.set()                   # (a disk that never answers; opened by release()/watchdog)
+        self.write_entered = threading.Event()
+        self._watchdog = threading.Timer(WATCHDOG_S, self.release)
+        self._watchdog.daemon = True
+        self._watchdog.start()
+
+    def release(self):
+        self.fail_writes = False
+        self.create_errors = 0
+        self.create_gate.set()
+        self.write_gate.set()
+
+    def open(self, file, mode='r', *args, **kwargs):
+        """io.open's stand-in: only write-opens of *.h264 in the run's folder go to the stand-in disk."""
+        name = str(file)
+        if name.startswith(self.folder) and name.endswith('.h264') and any(m in mode for m in 'xwa'):
+            self.create_entered.set()
+            while not self.create_gate.wait(0.05):
+                pass
+            if self.create_errors > 0:
+                self.create_errors -= 1
+                raise OSError(13, 'Permission denied (simulated)')
+            opened = SimDiskFile(self, file, mode)
+            self.files.append(opened)
+            return opened
+        return REAL_OPEN(file, mode, *args, **kwargs)
+
+
+class StuckWriter:
+    """One writer whose recording ended while its disk never answered (rawwriter counts it): its file's
+    write waits for the gate; the gate opens at the test's cleanup or the watchdog."""
+
+    def __init__(self):
+        self.gate = threading.Event()
+        watchdog = threading.Timer(WATCHDOG_S, self.gate.set)
+        watchdog.daemon = True
+        watchdog.start()
+        stuck = self
+
+        class StuckFile:
+            def write(self, data):
+                while not stuck.gate.wait(0.05):
+                    pass
+                return len(data)
+
+            def close(self):
+                pass
+
+        self.writer = rawwriter.RawWriter(StuckFile())
+        self.writer.offer(b'x' * 16, time.monotonic())
+        self.writer.end()                        # the recording ended; the disk has taken nothing since
+
+    def release(self):
+        self.gate.set()
+
+
+REAL_POPEN = subprocess.Popen
+
+
+class StandInPopen(REAL_POPEN):
+    """The stand-in converters are python scripts. Windows cannot launch a script by its name, so they are
+    started with this interpreter, on every system; anything else is launched unchanged."""
+
+    def __init__(self, args, *a, **k):
+        if isinstance(args, (list, tuple)) and args and str(args[0]).endswith('.py'):
+            args = [sys.executable, *args]
+        super().__init__(args, *a, **k)
+
+
+class RunOutcomes(unittest.TestCase):
+    """The whole run's outcome through the helper's own exit (gl_receive.run): every recording's outcome is in
+    the `receive` lines the app reads and the exit code is non-zero for any failed, refused or incomplete
+    recording, for a Record that could not create its file, and for work still unfinished when the helper
+    leaves; 0 for a clean run and for a receive-only run. Each adverse outcome here is followed by a saved
+    one: the earlier one keeps its own word and is never hidden by the later success."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = os.path.join(self.tmp.name, 'rec')
+        os.mkdir(self.folder)
+        # This battery controls storage outcomes. Its synthetic producer
+        # supplies whole pictures and known coverage. Keep the actual loss
+        # assessment, including refusals and transport faults. Receiving above
+        # tests the same helper without this evidence.
+        assess = loss.assess
+        proof = mock.patch.object(loss, 'assess', lambda account: assess(account, coverage=True, end_proven=True))
+        proof.start()
+        self.addCleanup(proof.stop)
+        self.disk = SimDisk(self.folder)
+        patch = mock.patch('io.open', self.disk.open)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(self.disk.release)
+        launcher = mock.patch('subprocess.Popen', StandInPopen)
+        launcher.start()
+        self.addCleanup(launcher.stop)
+        self.stuck = []
+        self.addCleanup(self._free_stuck)
+
+    def _free_stuck(self):
+        for stuck in self.stuck:
+            stuck.release()
+        self.stuck = []
+
+    def start(self, units=None, record=False, stop_wait_s=20, ffmpeg=None):
+        """gl_receive.run in a thread (as the app starts it), over FakeLink. -> the observers and controls."""
+        box = {'code': None}
+        link = FakeLink(list(units if units is not None else make_units(300)))
+        out, err = Output(), io.StringIO()
+        events = gl_events.Emitter(stream=err)
+        controls = gl_receive.Controls()
+        argv = ['--folder', self.folder] + (['--record'] if record else [])
+        args = gl_receive.parse_cli(argv)
+        source = UdpLiveSource(platform='darwin', usb_opener=lambda port: link)
+        patch = mock.patch('gui.recv.source.link_address', return_value=None)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        def work():
+            box['code'] = gl_receive.run(args, out, events, source, ffmpeg, controls,
+                                         tick_s=0.1, stop_wait_s=stop_wait_s)
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        return err, controls, box, thread
+
+    def wait_line(self, err, check, after=0, timeout=20):
+        """The newest `receive` line beyond index `after` passing check, within `timeout` (else None). Only
+        newer lines are seen: a queued signal can never pass on a line from before it was queued."""
+        def scan():
+            for line in reversed(receive_events(err)[after:]):
+                if check(line):
+                    return line
+            return None
+        return wait_event(scan, timeout)
+
+    def stop_run(self, controls, thread):
+        controls.request_stop()
+        thread.join(30)
+        self.assertFalse(thread.is_alive(), 'the helper did not leave')
+
+    def test_a_finisher_exception_cannot_leave_a_clean_exit_without_a_result(self):
+        # The worker can die after conversion, while reporting the result. Neither
+        # a live thread nor a failed conversion would then warn the helper.
+        with mock.patch.object(ReceiveSession, '_report', side_effect=RuntimeError('report interrupted')):
+            err, controls, box, thread = self.start(record=True)
+            try:
+                live = self.wait_line(err, lambda e: e['recording'] and e['pictures'] >= 5)
+                self.assertIsNotNone(live)
+            finally:
+                self.stop_run(controls, thread)
+        final = receive_events(err)[-1]
+        self.assertEqual(box['code'], gl_receive.EXIT_PROBLEM, final)
+        self.assertEqual(final['message'], 'record_failed')
+        row, = final['recordings']
+        self.assertEqual((row['result'], row['file']), ('failed', live['record_file']))
+        self.assertIn('report interrupted', row['detail'])
+        self.assertGreater(Path(row['file']).stat().st_size, 0)
+
+    def test_a_failed_recording_then_a_saved_one_keeps_both_and_exits_nonzero(self):
+        self.disk.fail_writes = True                            # the first recording's write fails
+        err, controls, box, thread = self.start(units=make_units(300, key_every=1))
+        self.assertIsNotNone(self.wait_line(err, lambda e: e['phase'] == 'live'), 'the run never went live')
+        at = len(receive_events(err))
+        controls.record(True)
+        failed = self.wait_line(err, lambda e: (e['message'] == 'record_failed'
+                                                and any(r['result'] == 'failed' for r in e['recordings'])),
+                                after=at)
+        self.assertIsNotNone(failed, 'the failed recording never reached the app')
+        self.disk.fail_writes = False                           # the disk answers again: the next Record saves
+        at = len(receive_events(err))
+        controls.record(True)
+        self.assertIsNotNone(self.wait_line(err, lambda e: e['recording'], after=at),
+                             'the second recording never started')
+        time.sleep(0.5)                                         # some units land in it (a key unit among them)
+        controls.record(False)
+        saved = self.wait_line(err, lambda e: any(r['result'] == 'saved' for r in e['recordings']), after=at)
+        self.assertIsNotNone(saved, 'the second recording was never saved')
+        self.assertEqual(saved['message'], 'record_failed')     # the saved one does not hide the failure
+        self.stop_run(controls, thread)
+        self.assertEqual(box['code'], gl_receive.EXIT_PROBLEM)
+        final = receive_events(err)[-1]
+        self.assertEqual(final['message'], 'record_failed')
+        self.assertEqual([r['result'] for r in final['recordings']], ['failed', 'saved'])
+        adverse, kept = final['recordings']
+        self.assertTrue(adverse['file'].endswith('.h264') and adverse['detail'])      # kept raw, first cause
+        self.assertTrue(Path(adverse['file']).is_file())
+        self.assertTrue(kept['file'].endswith('.h264') and Path(kept['file']).stat().st_size > 0)
+
+    def test_a_refused_record_then_a_saved_one_keeps_both_and_exits_nonzero(self):
+        err, controls, box, thread = self.start(units=make_units(300, key_every=1))
+        self.assertIsNotNone(self.wait_line(err, lambda e: e['phase'] == 'live'), 'the run never went live')
+        for _ in range(rawwriter.STUCK_WRITERS_MAX):
+            self.stuck.append(StuckWriter())                    # earlier recordings still stuck on their disk
+        at = len(receive_events(err))
+        controls.record(True)
+        refused = self.wait_line(err, lambda e: e['message'] == 'record_refused', after=at)
+        self.assertIsNotNone(refused, 'the refused Record never reached the app')
+        entry = [r for r in refused['recordings'] if r['result'] == 'refused']
+        self.assertEqual(len(entry), 1)
+        self.assertEqual(entry[0]['file'], '')                  # a refused Record never got a file
+        self.assertTrue(entry[0]['detail'])
+        self._free_stuck()                                      # the stuck disks answer again
+        self.assertTrue(wait_event(lambda: rawwriter.ended_writers() == 0), 'the stuck writers never ended')
+        at = len(receive_events(err))
+        controls.record(True)
+        self.assertIsNotNone(self.wait_line(err, lambda e: e['recording'], after=at),
+                             'the recording after the stuck writers freed never started')
+        time.sleep(0.5)
+        controls.record(False)
+        self.assertIsNotNone(self.wait_line(err, lambda e: any(r['result'] == 'saved' for r in e['recordings']),
+                                            after=at),
+                             'the recording after the refusal was never saved')
+        self.stop_run(controls, thread)
+        self.assertTrue(any('did not start' in e['text'] for e in events_of(err, 'log')))
+        self.assertEqual(box['code'], gl_receive.EXIT_PROBLEM)
+        final = receive_events(err)[-1]
+        self.assertEqual(final['message'], 'record_refused')    # the refusal stays visible
+        self.assertEqual([r['result'] for r in final['recordings']], ['refused', 'saved'])
+        self.assertEqual(rawwriter.ended_writers(), 0)
+
+    def test_an_incomplete_recording_then_a_saved_one_stays_distinct_and_exits_nonzero(self):
+        made = []
+        real_recording = record_mod.Recording
+
+        def factory(*args, **kwargs):
+            """The first recording of the run lost pictures on the way (the MP4 package's `loss` seam, stood in
+            for here): it saves, but not whole. The next one is whole."""
+            rec = real_recording(*args, **kwargs)
+            if not made:
+                rec.loss = 'the units with pictures 4 and 5 never arrived (simulated)'
+            made.append(rec)
+            return rec
+
+        with mock.patch.object(record_mod, 'Recording', factory):
+            err, controls, box, thread = self.start(units=make_units(300, key_every=1))
+            self.assertIsNotNone(self.wait_line(err, lambda e: e['phase'] == 'live'), 'the run never went live')
+            at = len(receive_events(err))
+            controls.record(True)
+            self.assertIsNotNone(self.wait_line(err, lambda e: e['recording'], after=at),
+                                 'the first recording never started')
+            time.sleep(0.5)
+            controls.record(False)
+            incomplete = self.wait_line(err, lambda e: any(r['result'] == 'incomplete' for r in e['recordings']),
+                                        after=at)
+            self.assertIsNotNone(incomplete, 'the incomplete recording never reached the app')
+            self.assertEqual(incomplete['message'], 'record_incomplete')
+            self.assertNotEqual(incomplete['message'], 'record_failed')     # distinct from failed
+            at = len(receive_events(err))
+            controls.record(True)
+            self.assertIsNotNone(self.wait_line(err, lambda e: e['recording'], after=at),
+                                 'the second recording never started')
+            time.sleep(0.5)
+            controls.record(False)
+            self.assertIsNotNone(self.wait_line(err, lambda e: any(r['result'] == 'saved'
+                                                                   for r in e['recordings']), after=at),
+                                 'the second recording was never saved')
+            self.stop_run(controls, thread)
+        self.assertEqual(box['code'], gl_receive.EXIT_PROBLEM)
+        final = receive_events(err)[-1]
+        self.assertEqual(final['message'], 'record_incomplete')
+        self.assertEqual([r['result'] for r in final['recordings']], ['incomplete', 'saved'])
+        words = {r['result'] for r in final['recordings']}
+        self.assertNotIn('failed', words)                       # nothing here was Failed either
+        self.assertTrue(final['recordings'][0]['file'].endswith('.h264'))
+
+    def test_a_record_whose_file_cannot_be_created_then_a_saved_one_exits_nonzero(self):
+        self.disk.create_errors = 1                             # the first Record's file is refused by the disk
+        err, controls, box, thread = self.start(units=make_units(300, key_every=1))
+        self.assertIsNotNone(self.wait_line(err, lambda e: e['phase'] == 'live'), 'the run never went live')
+        at = len(receive_events(err))
+        controls.record(True)
+        failed = self.wait_line(err, lambda e: e['message'] == 'record_failed', after=at)
+        self.assertIsNotNone(failed, 'the Record that got no file never reached the app')
+        self.assertIn('could not create the file', failed['detail'])
+        self.assertEqual(failed['recordings'], [])              # no file, so no outcome entry (the message says)
+        at = len(receive_events(err))
+        controls.record(True)
+        self.assertIsNotNone(self.wait_line(err, lambda e: e['recording'], after=at),
+                             'the retry never started a recording')
+        time.sleep(0.5)
+        controls.record(False)
+        self.assertIsNotNone(self.wait_line(err, lambda e: any(r['result'] == 'saved' for r in e['recordings']),
+                                            after=at),
+                             'the retry was never saved')
+        self.stop_run(controls, thread)
+        self.assertEqual(box['code'], gl_receive.EXIT_PROBLEM)
+        final = receive_events(err)[-1]
+        self.assertEqual(final['message'], 'record_failed')     # the create failure stays visible
+        self.assertEqual([r['result'] for r in final['recordings']], ['saved'])
+
+    def test_a_disk_that_never_answers_the_create_leaves_the_run_unfinished_and_exits_nonzero(self):
+        self.disk.create_gate.clear()                           # the create of the file never answers
+        err, controls, box, thread = self.start(record=True, stop_wait_s=1.0)
+        self.assertTrue(wait_event(lambda: self.disk.create_entered.is_set()),
+                        'the recording never reached the stuck create')
+        controls.request_stop()                                 # the helper leaves while the session waits
+        self.assertTrue(wait_event(lambda: box['code'] is not None), 'the helper never left')
+        self.assertEqual(box['code'], gl_receive.EXIT_PROBLEM)  # work still unfinished: not a clean run
+        self.assertEqual(receive_events(err)[-1]['phase'], 'stopping')
+        self.assertTrue(any('unfinished work' in e['text'] for e in events_of(err, 'log')))
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.disk.release()                                     # the disk answers again: the session can end
+        self.assertTrue(wait_event(lambda: self.disk.files and self.disk.files[0].closed))
+        late, = Path(self.folder).glob('*.h264')
+        self.assertEqual(late.read_bytes(), b'')
+        self.assertEqual(receive_events(err)[-1]['recordings'], [])
+
+    def _sleeping_converter(self, name='fake_ffmpeg_sleep.py'):
+        """A stand-in converter (no FFmpeg binary): sleeps GL_RX_FAKEFF_SLEEP seconds, then writes a fake MP4
+        of a passable size (the conversion phase of a recording's finish, at a pace a test can observe)."""
+        script = Path(self.tmp.name) / name
+        script.write_text('#!%s\nimport os, sys, time\n'
+                          'time.sleep(float(os.environ["GL_RX_FAKEFF_SLEEP"]))\n'
+                          'sys.stdout.buffer.write(b"MP4-SIM" + b"\\0" * 65536)\n' % sys.executable,
+                          encoding='utf-8')
+        script.chmod(0o755)
+        return str(script)
+
+    def test_a_conversion_longer_than_the_raw_store_limit_is_waited_for_and_saved_and_exits_zero(self):
+        # A healthy conversion that runs longer than the 5 s raw-store limit (8 s here, the shipped store
+        # limit stands): the limit is only for storing and closing the raw -- once the raw is stored, the
+        # conversion is waited for as upstream does, so the recording ends 'saved' and a run whose stop wait
+        # covers it (the helper's own 120 s, 20 s in this rig) exits 0, the MP4 made, the raw put into it.
+        script = self._sleeping_converter()
+        with mock.patch('gui.recv.record.Recording._verify', return_value=None), \
+                mock.patch.dict(os.environ, {'GL_RX_FAKEFF_SLEEP': '8'}):    # raw store limit: 5 s (shipped value)
+            err, controls, box, thread = self.start(record=True, ffmpeg=script)
+            self.assertIsNotNone(self.wait_line(err, lambda e: e['phase'] == 'live' and e['recording']),
+                                 'the run never went live recording')
+            time.sleep(0.5)
+            t0 = time.monotonic()
+            self.stop_run(controls, thread)
+            took = time.monotonic() - t0
+            self.assertGreaterEqual(took, 6.0)          # past the store limit: the conversion was waited for
+            self.assertLess(took, 20)                   # ...inside the helper's own stop wait, never past it
+            self.assertEqual(box['code'], gl_receive.EXIT_OK)
+            final = receive_events(err)[-1]
+            self.assertEqual((final['phase'], final['message']), ('idle', 'saved'))
+            outcomes = final['recordings']
+            self.assertEqual([r['result'] for r in outcomes], ['saved'])
+            mp4 = Path(outcomes[0]['file'])
+            self.assertEqual((mp4.suffix, mp4.parent), ('.mp4', Path(self.folder)))
+            self.assertGreater(mp4.stat().st_size, 0)
+            self.assertEqual(final['record_file'], str(mp4))
+            self.assertGreater(mp4.with_suffix('.h264').stat().st_size, 0)
+            self.assertFalse(any('unfinished work' in e['text'] for e in events_of(err, 'log')))
+
+    def test_a_failure_at_the_stop_limit_cannot_disappear_with_a_clean_exit(self):
+        # The finisher can return while the helper writes either its last status or its warning.
+        for point in ('receive', 'log', 'after return'):
+            with self.subTest(point=point):
+                self._fail_at_stop(point)
+
+    def _fail_at_stop(self, point):
+        release = threading.Event()
+        waiting = threading.Event()
+        sessions = []
+        stop = ReceiveSession.stop
+        emit = gl_events.Emitter.emit
+
+        def remember(session, wait):
+            sessions.append(session)
+            stop(session, wait)
+
+        def finish(rec, *_):
+            waiting.set()
+            if not release.wait(10):
+                raise AssertionError('the test did not release the finisher')
+            return 'failed', str(rec.path), 'delayed failure'
+
+        def write(emitter, event, **fields):
+            if event == point and waiting.is_set() and not release.is_set():
+                release.set()
+                sessions[0]._thread.join(5)
+            emit(emitter, event, **fields)
+
+        with mock.patch.object(ReceiveSession, 'stop', remember), \
+                mock.patch.object(record_mod.Recording, 'finish', finish), \
+                mock.patch.object(gl_events.Emitter, 'emit', write):
+            err, controls, box, thread = self.start(record=True, stop_wait_s=0.2)
+            try:
+                live = self.wait_line(err, lambda e: e['recording'] and e['pictures'] >= 5)
+                self.assertIsNotNone(live)
+                controls.request_stop()
+                thread.join(5)
+                self.assertFalse(thread.is_alive(), 'Stop waited for the gated conversion')
+                self.assertTrue(waiting.is_set())
+                self.assertEqual(release.is_set(), point != 'after return')
+            finally:
+                release.set()
+                self.stop_run(controls, thread)
+                for session in sessions:
+                    session._thread.join(5)
+        self.assertFalse(sessions[0].running())
+        row, = sessions[0].snapshot()['recordings']
+        self.assertEqual((row['result'], row['file'], row['detail']), ('failed', live['record_file'], 'delayed failure'))
+        self.assertEqual(box['code'], gl_receive.EXIT_PROBLEM)
+        self.assertTrue(any('unfinished work' in e['text'] for e in events_of(err, 'log')))
+        final = receive_events(err)[-1]
+        if point == 'after return':
+            self.assertEqual(final['recordings'], [])  # no verdict yet
+            self.assertEqual(final['message'], 'error')
+            self.assertIn('stop limit', final['detail'])
+            self.assertEqual(final['record_file'], live['record_file'])
+        else:
+            self.assertEqual(final['recordings'], [row])
+            self.assertEqual(final['message'], 'record_failed')
+            self.assertIn('delayed failure', final['detail'])
+
+    def test_a_conversion_past_the_helpers_own_stop_limit_is_unfinished_and_exits_nonzero(self):
+        # Observe the actual child and its owning session, even if the result lands after the last line.
+        script = self._sleeping_converter()
+        children, sessions = [], []
+        stop = ReceiveSession.stop
+
+        def remember(session, wait):
+            sessions.append(session)
+            stop(session, wait)
+
+        def launch(*a, **k):
+            child = StandInPopen(*a, **k)
+            children.append(child)
+            return child
+
+        with mock.patch.dict(os.environ, {'GL_RX_FAKEFF_SLEEP': '8'}), \
+                mock.patch.object(ReceiveSession, 'stop', remember), mock.patch('subprocess.Popen', launch):
+            err, controls, box, thread = self.start(record=True, ffmpeg=script, stop_wait_s=2.0)
+            self.assertIsNotNone(self.wait_line(err, lambda e: e['phase'] == 'live' and e['recording']),
+                                 'the run never went live recording')
+            time.sleep(0.5)
+            t0 = time.monotonic()
+            controls.request_stop()
+            self.assertTrue(wait_event(lambda: box['code'] is not None, 30), 'the helper never left')
+            self.assertLess(time.monotonic() - t0, 5.0)     # it left at its own limit, not the conversion's
+            self.assertEqual(box['code'], gl_receive.EXIT_PROBLEM)
+            final = receive_events(err)[-1]
+            self.assertTrue(any('unfinished work' in e['text'] for e in events_of(err, 'log')))
+            child, = children
+            self.assertIsNotNone(child.returncode)
+            self.assertNotEqual(child.returncode, 0)
+            self.assertTrue(wait_event(lambda: not gl_receive.unfinished(sessions[0])))
+            row, = sessions[0].snapshot()['recordings']
+            self.assertIn(final['recordings'], ([], [row]))
+            self.assertEqual(row['result'], 'failed')
+            self.assertIn('cancelled', row['detail'])
+            self.assertGreater(Path(row['file']).stat().st_size, 0)
+            thread.join(30)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(list(Path(self.folder).glob('*.mp4')), [])
+
+    def test_a_failed_session_start_still_closes_the_pipe(self):
+        args = gl_receive.parse_cli([])
+        pipes = []
+        close = gl_receive.UnitPipe.close
+
+        def remember(pipe):
+            close(pipe)
+            pipes.append(pipe)
+
+        with mock.patch.object(gl_receive.UnitPipe, 'close', remember), \
+                mock.patch.object(ReceiveSession, 'start', side_effect=RuntimeError('no thread')), \
+                self.assertRaisesRegex(RuntimeError, 'no thread'):
+            gl_receive.run(args, Output(), None, types.SimpleNamespace(name='fake'), None, gl_receive.Controls())
+        pipe, = pipes
+        self.assertFalse(pipe._thread.is_alive())
+
+    def test_stop_does_not_wait_for_a_manual_open_on_the_control_thread(self):
+        self.disk.create_gate.clear()
+        err, controls, box, thread = self.start(stop_wait_s=.3)
+        try:
+            self.assertIsNotNone(self.wait_line(err, lambda e: e['phase'] == 'live'))
+            controls.record(True)
+            self.assertTrue(self.disk.create_entered.wait(3))
+            controls.request_stop()
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(box['code'], gl_receive.EXIT_PROBLEM)
+            self.assertFalse(any(e['recording'] for e in receive_events(err)))
+        finally:
+            self.disk.release()
+            self.stop_run(controls, thread)
+        self.assertTrue(wait_event(lambda: self.disk.files and self.disk.files[0].closed))
+
+    def test_foreign_workers_do_not_own_this_run(self):
+        release = threading.Event()
+        worker = threading.Thread(name='recv-finish', target=release.wait, args=(10,))
+        worker.start()
+        try:
+            err, controls, box, thread = self.start()
+            self.assertIsNotNone(self.wait_line(err, lambda e: e['phase'] == 'live'))
+            self.stop_run(controls, thread)
+            self.assertTrue(worker.is_alive())
+            self.assertEqual(box['code'], gl_receive.EXIT_OK)
+        finally:
+            release.set()
+            worker.join()
+
+    def test_stuck_storage_at_the_stop_fails_on_time_without_a_conversion_and_does_not_hold_stop(self):
+        # The 5 s limit applies to storing and closing the raw: storage that never answers fails the
+        # recording on time, counted once from the Stop (never the helper's 120 s); no conversion is even
+        # started; the raw is kept (it completes when the disk answers) and reported failed, exit non-zero.
+        marker = Path(self.tmp.name) / 'converter-ran'
+        script = Path(self.tmp.name) / 'fake_ffmpeg_marker.py'
+        script.write_text('#!%s\nopen(%r, "w").write("ran")\n' % (sys.executable, str(marker)),
+                          encoding='utf-8')
+        script.chmod(0o755)
+        err, controls, box, thread = self.start(record=True, ffmpeg=str(script))
+        self.assertIsNotNone(self.wait_line(err, lambda e: e['phase'] == 'live' and e['recording']),
+                             'the run never went live recording')
+        time.sleep(0.5)
+        self.disk.write_gate.clear()                        # the disk answers nothing from here
+        t0 = time.monotonic()
+        controls.request_stop()
+        self.assertTrue(wait_event(lambda: box['code'] is not None, 30), 'the helper never left')
+        took = time.monotonic() - t0
+        self.assertLessEqual(took, 2 * rawwriter.WAIT_LIMIT_S + 1.0)    # on time: the one limit, not held
+        self.assertTrue(self.disk.write_entered.is_set(), 'the disk was never waited on: the scenario is off')
+        self.assertEqual(box['code'], gl_receive.EXIT_PROBLEM)
+        final = receive_events(err)[-1]
+        self.assertEqual(final['message'], 'record_failed')
+        self.assertIn('5 s limit', final['detail'])         # the one store limit counted from the Stop
+        outcomes = final['recordings']
+        self.assertEqual([r['result'] for r in outcomes], ['failed'])
+        raw = Path(outcomes[0]['file'])
+        self.assertEqual(raw.suffix, '.h264')               # the raw is kept
+        self.assertFalse(marker.exists())                   # no conversion was even started
+        self.assertEqual(list(Path(self.folder).glob('*.mp4')), [])
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.disk.release()                                 # the disk answers again: the raw completes
+        self.assertTrue(wait_event(lambda: rawwriter.ended_writers() == 0, timeout=10),
+                        'the stuck writer never drained after the disk answered')
+        joined = b''.join(make_units(300))
+        data = raw.read_bytes()
+        self.assertTrue(len(data) > 0 and data == joined[:len(data)],
+                        'the kept raw is not an exact prefix of the accepted stream')
+
+    def test_a_clean_run_records_saves_and_exits_zero(self):
+        err, controls, box, thread = self.start(record=True)
+        self.assertIsNotNone(self.wait_line(err, lambda e: e['phase'] == 'live' and e['recording']),
+                             'the run never went live recording')
+        time.sleep(0.5)
+        self.stop_run(controls, thread)
+        self.assertEqual(box['code'], gl_receive.EXIT_OK)
+        final = receive_events(err)[-1]
+        self.assertEqual((final['phase'], final['message']), ('idle', 'saved'))
+        outcomes = final['recordings']
+        self.assertEqual([r['result'] for r in outcomes], ['saved'])
+        self.assertTrue(Path(outcomes[0]['file']).is_file() and Path(outcomes[0]['file']).stat().st_size > 0)
+
+    def test_a_receive_only_run_exits_zero_with_no_outcomes(self):
+        err, controls, box, thread = self.start()
+        self.assertIsNotNone(self.wait_line(err, lambda e: e['phase'] == 'live'), 'the run never went live')
+        time.sleep(0.3)
+        self.stop_run(controls, thread)
+        self.assertEqual(box['code'], gl_receive.EXIT_OK)
+        for line in receive_events(err):
+            self.assertEqual(line['recordings'], [])            # nothing was recorded, nothing to report
+        final = receive_events(err)[-1]
+        self.assertEqual((final['phase'], final['message']), ('idle', 'idle'))
+        self.assertEqual(list(Path(self.folder).glob('*.h264')), [])
 
 
 class SlowApp(unittest.TestCase):
@@ -335,6 +1011,18 @@ class Consent(unittest.TestCase):
                 mock.patch.object(gl_receive, 'run') as run:
             code = gl_receive.main(argv + ['--folder', tmp], events=gl_events.Emitter(stream=err))
         return code, err, (pydeps, guard, choose, run)
+
+    def test_problem_exit_does_not_claim_a_completed_stop(self):
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(gl_receive.gl_backend, 'prime_libusb'), \
+                mock.patch.object(gl_receive, 'take_guard', return_value=mock.Mock()), \
+                mock.patch.object(gl_receive, 'signal', mock.MagicMock()), \
+                mock.patch.object(gl_receive, 'choose_source'), mock.patch.object(gl_receive, 'find_ffmpeg'), \
+                mock.patch.object(gl_receive, 'run', return_value=gl_receive.EXIT_PROBLEM):
+            code = gl_receive.main(['--consent-service-mode', '--folder', tmp], events=gl_events.Emitter(stream=err))
+        self.assertEqual(code, gl_receive.EXIT_PROBLEM)
+        self.assertEqual(events_of(err, 'exit')[-1]['code'], code)
+        self.assertNotIn('Receiver stopped.', err.getvalue())
 
     def test_without_the_flag_nothing_starts(self):
         for argv in ([], ['--watch-parent'], ['--watch-parent', '--record']):
