@@ -31,9 +31,12 @@ survives the sequence wrapping past 65535.
 
 The receiver is single-threaded, like the reference implementation.
 """
+import hashlib
 import random
 import struct
 from collections import deque, namedtuple
+
+from gui.recv.ingress import Ingress, Lost
 
 #: What one accepted datagram produced: a whole video unit (or None), the
 #: acknowledgement packet to send back for it (or None), and whether this datagram
@@ -44,9 +47,10 @@ PacketResult = namedtuple('PacketResult', 'video acknowledgement confirmed')
 class _Unit:
     """One video unit being reassembled from its parts."""
 
-    __slots__ = ('parts', 'received', 'complete', 'counted')
+    __slots__ = ('parts', 'received', 'complete', 'counted', 'first', 'last', 'passed')
 
     def __init__(self, count):
+        self.first = self.last = self.passed = None     # positions of its parts (gui/recv/ingress.py)
         self.parts = [None] * count
         self.received = 0
         self.complete = False
@@ -63,13 +67,15 @@ class LiveProtocol:
 
     _MAX_UNITS = 32
 
-    def __init__(self, session=None):
+    def __init__(self, session=None, ingress=None):
         # 1..0xFFFE: never 0 or 0xFFFF (docs/research/goggles-liveview-bitrate.md, hardening note)
         self._session = session if session is not None else random.randint(1, 0xFFFE)
         self._units = {}
         self._order = deque()
         self.video_bytes = 0
         self.dropped_units = 0      # forgotten before all their parts arrived
+        self._ingress = ingress if ingress is not None else Ingress()
+        self.completed = None       # (first, last, passed) positions of the unit accept() returned last
 
     @property
     def session(self):
@@ -141,32 +147,67 @@ class LiveProtocol:
             return PacketResult(None, None, False)
         sequence = struct.unpack_from('<H', message, 4)[0]
         key = ((sequence & 0xfff8) - part * 8) & 0xffff
+        position = self._ingress.step()
         unit = self._units.get(key)
         if unit is None:
             if len(self._units) >= self._MAX_UNITS:
                 gone = self._units.pop(self._order.popleft())
                 if not (gone.complete or gone.counted):     # an already-counted unit is not counted twice
                     self.dropped_units += 1
+                if not gone.complete:
+                    self._ingress.lose(self._lost('parts', gone, position))
             unit = _Unit(count)
+            unit.first = position
             self._units[key] = unit
             self._order.append(key)
         if len(unit.parts) != count:
+            self._ingress.conflict()
             return PacketResult(None, None, False)
         ack = self._create_ack(sequence) if part + 1 == count else None
         if unit.complete or unit.parts[part] is not None:
+            payload = bytes(message[20:])
+            if unit.complete:
+                payload = hashlib.sha256(payload).digest()
+            if unit.parts[part] != payload:
+                self._ingress.conflict()
             return PacketResult(None, ack, False)
         unit.parts[part] = bytes(message[20:])
         self.video_bytes += n - 20
         unit.received += 1
+        unit.last = position
         if unit.received != count:
             return PacketResult(None, ack, False)
         frame = b''.join(unit.parts)
         if unit.counted:
             self.dropped_units -= 1               # it completed after all: not a lost unit
             unit.counted = False
-        unit.parts = [None] * count
+        # Keep only bounded fingerprints for the existing 32-unit dedup window.
+        unit.parts = [hashlib.sha256(data).digest() for data in unit.parts]
         unit.complete = True
+        self.completed = (unit.first, unit.last, unit.passed)
+        for older in self._order:
+            if older == key:
+                break
+            waiting = self._units[older]
+            if not waiting.complete and waiting.passed is None:
+                waiting.passed = position       # a unit that began after it is whole: it is overdue from here on
         return PacketResult(frame, ack, False)
+
+    @staticmethod
+    def _lost(kind, unit, passed):
+        return Lost(kind, unit.first, unit.last, unit.passed or passed, unit.received, len(unit.parts))
+
+    def unfinished(self):
+        """The units still missing parts, oldest first, as gui/recv/ingress.py Lost: 'late' when a newer unit is whole
+        already, else 'tail'. Nothing is changed or counted by asking."""
+        return [self._lost('late' if unit.passed else 'tail', unit, None)
+                for unit in (self._units[key] for key in self._order) if not unit.complete]
+
+    def discard(self):
+        """This instance is about to be replaced: its unfinished units are lost to the interval they came in."""
+        for key in self._order:
+            if not self._units[key].complete:
+                self._ingress.lose(self._lost('restart', self._units[key], self._ingress.position))
 
     def abandon_unfinished(self):
         """Provisionally count the units still missing parts that entered the cache before a
