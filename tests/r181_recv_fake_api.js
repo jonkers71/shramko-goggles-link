@@ -7,7 +7,8 @@
   const ok = o => Promise.resolve(Object.assign({ok: true}, o || {}));
   const NUL = {width: null, height: null, fps: null, mbps: null, pictures: null, dropped: null, seconds: null};
   const S = {phase: 'idle', message: 'shell.rx_msg_idle', detail: '', preview_url: '', recording: false, record_file: '',
-             folder: 'C:\\Users\\x\\Videos\\Goggles', stats: Object.assign({}, NUL), can_start: true, net: 'ready'};
+             folder: 'C:\\Users\\x\\Videos\\Goggles', stats: Object.assign({}, NUL), can_start: true, net: 'ready',
+             tile_warning: ''};
   let reply = {ok: true, message: '', detail: ''};
   const rec = (name, arg) => { calls.push(arg === undefined ? name : name + ':' + JSON.stringify(arg));
                                return Promise.resolve(Object.assign({}, reply)); };
@@ -26,7 +27,7 @@
     receive: {state: () => { calls.push('state'); return Promise.resolve(JSON.parse(JSON.stringify(S))); },
               start: o => rec('start', o), stop: () => rec('stop'), record: on => rec('record', on),
               setup_network: () => rec('setup_network'), choose_folder: () => rec('choose_folder'),
-              open_folder: () => rec('open_folder')},
+              open_folder: () => rec('open_folder'), dismiss_tile_warning: () => rec('dismiss_tile_warning')},
   }};
   const desc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
   Object.defineProperty(HTMLImageElement.prototype, 'src', {configurable: true, enumerable: desc.enumerable,

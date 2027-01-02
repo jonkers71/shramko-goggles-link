@@ -231,10 +231,11 @@ def test_a_recording_is_saved_as_an_mp4_by_copy(clip, goggles, sessions, tmp_pat
     assert snap['recording'] and re.search(r'goggles-\d{8}-\d{6}\.h264$', snap['record_file'])
     rx.stop(wait=60)
     files = sorted(p.name for p in tmp_path.iterdir())
-    assert len(files) == 1 and re.fullmatch(r'goggles-\d{8}-\d{6}\.mp4', files[0]), files
+    assert len(files) == 2 and re.fullmatch(r'goggles-\d{8}-\d{6}\.unknown\.mp4', files[1]), files
+    assert files[1].replace('.unknown.mp4', '.h264') == files[0]
     snap = rx.snapshot()
-    assert snap['message'] == 'shell.rx_msg_saved' and snap['record_file'].endswith('.mp4')
-    info = ffprobe(tmp_path / files[0])
+    assert snap['message'] == 'shell.rx_msg_record_unknown' and snap['record_file'].endswith('.unknown.mp4')
+    info = ffprobe(tmp_path / files[1])
     assert (info['codec_name'], info['width'], info['height']) == ('h264', 640, 360)
     assert int(info['nb_read_frames']) >= 50
 
@@ -248,9 +249,10 @@ def test_recording_starts_and_stops_while_live(clip, goggles, sessions, tmp_path
     time.sleep(1.5)
     ok, _, _ = rx.set_record(False)
     assert ok and not rx.snapshot()['recording']
-    assert wait_for(lambda: rx.snapshot()['message'] == 'shell.rx_msg_saved', 30)
-    assert rx.snapshot()['phase'] == 'live' and rx.snapshot()['record_file'].endswith('.mp4')
-    assert [p.suffix for p in tmp_path.iterdir()] == ['.mp4']
+    # On lands mid-GOP. The leading pictures before the next SPS could not enter the recording.
+    assert wait_for(lambda: rx.snapshot()['message'] == 'shell.rx_msg_record_incomplete', 30), rx.snapshot()
+    assert rx.snapshot()['phase'] == 'live' and rx.snapshot()['record_file'].endswith('.incomplete.mp4')
+    assert sorted(p.suffix for p in tmp_path.iterdir()) == ['.h264', '.mp4']
 
 
 def test_without_ffmpeg_the_recording_stays_raw_h264(clip, goggles, sessions, tmp_path):
@@ -260,7 +262,8 @@ def test_without_ffmpeg_the_recording_stays_raw_h264(clip, goggles, sessions, tm
     rx.stop(wait=20)
     files = list(tmp_path.iterdir())
     assert [p.suffix for p in files] == ['.h264'] and h264.has_sps(files[0].read_bytes()[:4096])
-    assert rx.snapshot()['message'] == 'shell.rx_msg_saved'
+    assert rx.snapshot()['message'] == 'shell.rx_msg_record_unknown'
+    assert files[0].name.endswith('.unknown.h264')
 
 
 def test_a_folder_that_cannot_be_written_is_a_record_failure_not_a_stop(clip, goggles, sessions, tmp_path):

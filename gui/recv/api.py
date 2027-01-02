@@ -45,10 +45,12 @@ import os
 import sys
 import threading
 import time
+from collections import deque
+from functools import partial
 
 from gui import i18n
 from gui import jsapi as js
-from gui.recv import netsetup
+from gui.recv import netsetup, preflight, rawwriter
 from gui.recv import playback
 from gui.recv import screencast
 from gui.recv import share_switch
@@ -62,7 +64,7 @@ from gui.recv.source import AdbLiveSource, UdpLiveSource
 #: The only message keys the window gets (gui/ui/i18n has their texts).
 MESSAGES = tuple('shell.rx_msg_' + k for k in (
     'idle', 'busy_pc', 'no_adapter', 'several', 'needs_setup', 'setup_cancelled', 'setup_failed', 'waiting_picture',
-    'live', 'picture_stopped', 'no_ffmpeg', 'saved', 'record_failed', 'error',
+    'live', 'picture_stopped', 'no_ffmpeg', 'saved', 'record_failed', 'record_refused', 'record_incomplete', 'record_unknown', 'error',
     'tg_no_goggles', 'tg_not_installed', 'tg_busy', 'tg_no_frames', 'tg_ended', 'tile_off', 'share_paused',
     'playback', 'playback_copy', 'service_mode', 'consent_needed', 'service_stopping', 'fallback', 'goggles_silent',
     'goggles_off'))
@@ -83,6 +85,12 @@ FOLDER_KEY = 'recv_folder'
 #: switched off but charging (on USB, silent) or switched off during the step keep the tab waiting for ever.
 REACH_TOTAL_S = 90.0
 
+#: provisional: a run-log line's write may hold its caller at most this long. Log lines are
+#: written on one helper thread in order; when the disk holding the log hangs, a caller (a start, a Stop, a
+#: status answer) waits at most this, then goes on without the line landed (it still lands when the disk
+#: answers).
+LOG_WAIT_S = 1.0
+
 
 class _Hold:
     """Counts as receiving while Start's service-mode step runs: gui/stream.py refuses a PC -> goggles start, so no
@@ -101,8 +109,8 @@ def normal_goggles():
     the process list only; nothing is sent to any device.
 
     None: no Goggles 3 in normal mode on USB (none, already in service mode, only another DJI device): Start does what
-    it did before. {'bus': bus name, 'why': ''}: the step may run. {'bus': '', 'why': reason}: it must not (two Goggles
-    3, tinkerglass' USB mode, a Goggles 3 candidate whose model is not read, another DJI device in service mode, DJI
+    it did before. A stale or ambiguous choice raises SelectionError. {'bus': bus name, 'why': ''}: the step may run.
+    {'bus': '', 'why': reason}: it must not (tinkerglass' USB mode, a Goggles 3 candidate whose model is not read, another DJI device in service mode, DJI
     Assistant 2 open, a list that cannot be read)."""
     def no(why):
         return {'bus': '', 'why': why}
@@ -110,12 +118,23 @@ def normal_goggles():
         import shramko_goggles_link  # noqa: F401 - puts orchestrator/ on sys.path, as gui/stream.py does
         import winpnp
         from gui import analog
-        facts = analog.usb_facts(analog.usb_census(winpnp.usb_nodes()))
+        nodes = list(winpnp.usb_nodes())
+        census = analog.usb_census(nodes)
+        chosen = os.environ.get('SHRAMKO_GOGGLES', '').strip()
+        if chosen:
+            matches = [d['bus_name'] for d in census if d['bus_name'] and chosen.lower()
+                       in (d['bus_name'].lower(), d['bus_name'].lower().split('-')[0])]
+            if len(matches) == 1:
+                chosen = matches[0]
+        facts = analog.usb_facts(census, chosen=chosen)
     except Exception as error:  # noqa: BLE001
         return no('the USB list could not be read: %s' % _first_line(error))
     usb = facts.get('usb')
-    if usb == 'two':
-        return no('two or more DJI Goggles 3 are on USB')
+    if usb in ('two', 'chosen_gone', 'chosen_not_g3'):
+        candidates = {d['key'] for d in census}
+        ports = [n.get('location') or 'position unknown' for n in nodes if n['id'].upper() in candidates]
+        why = ('Multiple DJI Goggles 3 on USB' if usb == 'two' else 'The selected Goggles 3 are unavailable')
+        raise source_mod.SelectionError('%s (%s). Connect only the chosen goggles.' % (why, ', '.join(ports) or 'none'))
     if usb == 'adb_other':
         return no('another DJI device is in service mode')
     if usb != 'goggles3' or facts.get('adb'):
@@ -150,7 +169,16 @@ def reach_service(bus, total_s, cancel=None, silent=None):
         if cancel is not None and cancel.is_set():      # review 3ef20ed0 #2: Stop came while adb was looked up
             raise sl.ServiceModeCancelled(sl.REACH_STOPPED_TEXT)
         with analog.pinned(bus):
-            sl.reach_within(adb, 1, {'close_assistant': False}, total_s, total_s=total_s, cancel=cancel, silent=silent)
+            import device_profiles
+            try:
+                sl.reach_within(adb, 1, {'close_assistant': False}, total_s, total_s=total_s, cancel=cancel, silent=silent)
+            except (device_profiles.TwoGoggles, sl.Fatal) as error:
+                # The launcher also wraps TwoGoggles in Fatal during a late re-enumeration.
+                if not isinstance(error, device_profiles.TwoGoggles) and not isinstance(
+                        error.__context__, device_profiles.TwoGoggles):
+                    raise
+                normal_goggles()  # give the PnP positions when that list is ambiguous
+                raise source_mod.service_ambiguity(adb) from None
 
 
 def saved_folder(base=None):
@@ -233,12 +261,16 @@ class ReceiveApi(js.ReceiveApi):
         self._net_every_s = net_every_s
         self._clock = clock
         self._session_options = dict(session_options or {})
+        self._tile_warnings = deque()
+        self._tile_seq = 0
         self._lock = threading.Lock()
         self._rx = None
+        self._starting = None
         self._net = 'unknown'
         self._net_at = None
         self._net_thread = None
         self._setting_up = False
+        self._checking_output = False
 
     # -- helpers ------------------------------------------------------------------------------------------
     @property
@@ -301,12 +333,14 @@ class ReceiveApi(js.ReceiveApi):
         rx = self._rx
         if rx is None:
             out = {'phase': 'idle', 'message': 'shell.rx_msg_idle', 'detail': '', 'vars': {}, 'preview_url': '',
-                   'recording': False, 'record_file': '', 'folder': self.folder,
+                   'recording': False, 'record_file': '', 'folder': self.folder, 'recordings': [],
+                   'tile_warning': '',
                    'stats': {'width': None, 'height': None, 'fps': None, 'mbps': None, 'pictures': None,
                              'dropped': None, 'seconds': None}}
         else:
             out = rx.snapshot()
-            out['folder'] = self.folder
+            if not rx.running():
+                out['folder'] = self.folder
         if out['phase'] == 'live':
             self._net, self._net_at = 'ready', self._clock()
         elif self._platform != 'darwin':
@@ -320,7 +354,8 @@ class ReceiveApi(js.ReceiveApi):
         out['sources'] = ['live', 'screencast'] if (self._tg or self._source == 'screencast') else ['live']
         pc_busy = self._pc_busy()
         running = self._running()
-        out['can_start'] = not running and not self._setting_up and not self._reaching and not pc_busy
+        out['can_start'] = (self._starting is None and not running and not self._checking_output
+                            and not self._setting_up and not self._reaching and not pc_busy)
         late, fallback = self._late, self._fallback
         stepping = self._reaching and not running
         # G8 59c28050 F1: the whole service-mode step counts as running for the page (phase preparing: an enabled Stop);
@@ -342,11 +377,17 @@ class ReceiveApi(js.ReceiveApi):
         # F2a: the OTG path that runs because service mode was not used says why, as long as it runs
         out['fallback'] = fallback if (fallback is not None and running and rx is not None
                                        and rx is self._fallback_rx) else ''
+        # Dismissal and collection use one lock. A stale session snapshot cannot re-post an old warning.
+        with self._lock:
+            self._collect_tile_warnings()
+            out['tile_warn_seq'], out['tile_warning'] = self._tile_warnings[0] if self._tile_warnings else (0, '')
         return out
 
     def _refused(self, own=False):
         """The answer when a start cannot begin now (receiving, the service-mode step or the network step runs), else
         None. `own`: the service-mode step's own start of the session."""
+        if self._checking_output or self._starting is not None:
+            return _answer(False, 'shell.rx_msg_waiting_picture', 'the receiver is starting')
         if self._running():
             snap = self._rx.snapshot()
             return _answer(False, snap['message'], snap['detail'])
@@ -366,26 +407,40 @@ class ReceiveApi(js.ReceiveApi):
         """
         if self._platform == 'darwin' or self._pc_busy():
             return None
-        self._refresh_net(block=True)
+        if self._net_status is netsetup.status and netsetup.os.name == 'nt':
+            adapters = netsetup.adapters()
+            if adapters and len(adapters) > 1:
+                locations = ', '.join(a.get('guid') or 'unknown' for a in adapters)
+                return _answer(False, 'shell.rx_msg_several',
+                               'Multiple USB network adapters (%s). Connect only one.' % locations)
+            self._net, self._net_at = netsetup.classify(adapters), self._clock()
+        else:
+            self._refresh_net(block=True)
+        if self._net == 'several':
+            return _answer(False, 'shell.rx_msg_several', 'Multiple USB network adapters. Connect only one.')
         if self._net != 'needs_setup':
             return None
         out = self.setup_network()
         return None if out['ok'] else out
 
     def _in_service_mode(self):
-        """True when goggles in this program's service mode are on adb (runs adb; Start only, never state())."""
+        """The selected service device (runs adb at Start only), so its transport can be rechecked at open."""
         if self._pc_busy():
             return False                # the start is refused below anyway; adb stays the Session's
         find = self._service_goggles or source_mod.find_service_goggles
         try:
-            return find() is not None
+            return find()
+        except source_mod.SelectionError:
+            raise
         except Exception:  # noqa: BLE001 - not known: the OTG path, as before
             return False
 
     def _run_log(self, text):
+        """One run-log line, never a wait for the disk on the caller's thread beyond LOG_WAIT_S (a hung
+        run-log append may not hold a Stop or a status answer hostage; the write still runs on the worker)."""
         try:
-            (self._log or share_switch.run_log)(text)
-        except Exception:  # noqa: BLE001 - a log line never stops a start
+            runlog.post(self._log or share_switch.run_log, text, LOG_WAIT_S)
+        except Exception:  # noqa: BLE001 - a log line never stops a start, as before
             pass
 
     def _may_reach(self):
@@ -396,6 +451,8 @@ class ReceiveApi(js.ReceiveApi):
         look = self._normal_goggles or normal_goggles
         try:
             found = look()
+        except source_mod.SelectionError:
+            raise
         except Exception as error:  # noqa: BLE001
             found = {'bus': '', 'why': 'the USB list could not be read: %s' % _first_line(error)}
         if found is not None and found.get('why'):
@@ -415,21 +472,54 @@ class ReceiveApi(js.ReceiveApi):
                 self._late = self._fallback = self._fallback_rx = None
                 self._cancel.clear()
                 self._silent.clear()
+                self._checking_output = bool(opts.get('record'))
+        output = None
         if refused is None:             # F2a: one run log per Start of this tab (runlog.py)
-            runlog.begin('Start, source %s, record %s' % (source, bool(opts.get('record'))))
+            try:
+                runlog.begin('Start, source %s, record %s' % (source, bool(opts.get('record'))))
+                if self._checking_output:
+                    # A worker that outlives the deadline may read, never update the saved folder.
+                    folder = self._folder
+                    output = preflight.movie(
+                        lambda: folder or saved_folder(self._settings_base) or record_mod.default_folder(),
+                        self._find_ffmpeg)
+            except Exception as error:
+                return _answer(False, 'shell.rx_msg_record_failed', rawwriter.describe(error))
+            finally:
+                with self._lock:
+                    self._checking_output = False
+            if self._cancel.is_set():
+                return _answer(False, 'shell.rx_msg_idle', 'Start cancelled')
         adb_mode = False
+        usb_port = None
         if refused is None and source == 'live':
-            adb_mode = self._in_service_mode()
-            found = None if adb_mode else self._may_reach()
+            from gui.recv import usbnet
+            try:
+                # With several links a unique RNDIS port cannot identify an adb transport.
+                multiple = False
+                if self._platform == 'darwin' and self._make_source is UdpLiveSource and not self._pc_busy():
+                    selection = usbnet.UsbSelection()
+                    multiple = selection.check()
+                    usb_port = selection.port
+                adb_mode = not multiple and self._in_service_mode()
+                found = None if adb_mode else self._may_reach()
+            except source_mod.SelectionError as error:
+                return _answer(False, 'shell.rx_msg_error', str(error))
+            except usbnet.AmbiguousUsbDevices as error:
+                return _answer(False, 'shell.rx_msg_several', error.strerror)
+            except usbnet.PortChoiceError as error:
+                return _answer(False, 'shell.rx_msg_no_adapter', error.strerror)
+            except OSError as error:
+                return _answer(False, 'shell.rx_msg_error', _first_line(error))
             if found is not None:       # service mode first, in a thread of its own; Start answers at once
-                return self._reach_then_start(found['bus'], bool(opts.get('record')))
+                return self._reach_then_start(found['bus'], bool(opts.get('record')), output)
             if not adb_mode:            # service mode needs no network step (no administrator permission)
                 refused = self._network_first()
         if refused is not None:
             return refused
-        return self._begin(source, adb_mode, bool(opts.get('record')))
+        return self._begin(source, adb_mode, bool(opts.get('record')), output=output, usb_port=usb_port)
 
-    def _reach_then_start(self, bus, record):
+    def _reach_then_start(self, bus, record, output=None):
         with self._lock:
             refused = self._refused()
             if refused is not None:
@@ -441,21 +531,33 @@ class ReceiveApi(js.ReceiveApi):
                 return _answer(False, 'shell.rx_msg_busy_pc')
             self._reaching, self._late = True, None
             self._source = 'live'
-            self._reach_thread = threading.Thread(target=self._reach_run, args=(bus, record, hold),
-                                                  name='recv-service-mode', daemon=True)
-            self._reach_thread.start()
+            self._reach_thread = None
+        try:
+            rawwriter.launch('recv-service-mode', self._reach_run, bus, record, hold, output,
+                             publish=lambda t: setattr(self, '_reach_thread', t))
+        except BaseException as error:
+            with self._lock:
+                self._reaching = False
+                hold.release()
+            if not isinstance(error, Exception):
+                raise
+            return _answer(False, 'shell.rx_msg_error', rawwriter.describe(error))
         return _answer(True, 'shell.rx_msg_service_mode')
 
-    def _reach_run(self, bus, record, hold):
+    def _reach_run(self, bus, record, hold, output=None):
         """The service-mode step, then the session: adb when the goggles came into service mode, else the OTG path
         (its network step included) after one run-log line why. The answer of a start that did not begin is kept
         for state() until the next Start."""
         answer = None
         try:
+            if self._cancel.is_set():
+                return
             try:
                 (self._reach_service or reach_service)(bus, self._reach_total_s, cancel=self._cancel,
                                                        silent=self._silent)
                 why = ''
+            except source_mod.SelectionError:
+                raise
             except (Exception, SystemExit) as error:  # noqa: BLE001 - sl.Fatal, the time limit, no adb: the OTG path
                 why = _first_line(error)
             if self._cancelled(why):
@@ -477,7 +579,7 @@ class ReceiveApi(js.ReceiveApi):
                     answer = None
                     return
             if answer is None:
-                answer = self._begin('live', adb_mode, record, own=True)
+                answer = self._begin('live', adb_mode, record, own=True, output=output)
                 if answer is None:              # Stop came just before the session's start (checked under the lock)
                     self._cancelled(why)
         except Exception as error:  # noqa: BLE001 - never a thread that dies with the tab waiting
@@ -496,7 +598,7 @@ class ReceiveApi(js.ReceiveApi):
                       % (why or 'service mode reached'))
         return True
 
-    def _begin(self, source, adb_mode, record, own=False):
+    def _begin(self, source, adb_mode, record, own=False, output=None, usb_port=None):
         """The session of a start: made, claimed, checked against the PC -> goggles Session, started. `own` (the
         service-mode step's thread): None when Stop came meanwhile; checked under the lock stop() sets it under, so
         either the session is made and stop() stops it, or nothing is made."""
@@ -508,18 +610,34 @@ class ReceiveApi(js.ReceiveApi):
                 return refused
             if source == 'screencast':
                 make = self._make_screencast
+            elif usb_port and not adb_mode:
+                make = partial(UdpLiveSource, usb_port=usb_port)
+            elif adb_mode and self._make_adb_source is AdbLiveSource:
+                make = partial(AdbLiveSource, transport=getattr(adb_mode, 'transport', None))
             else:
                 make = self._make_adb_source if adb_mode else self._make_source
             extra = dict(self._session_options)
             if adb_mode and source == 'live':   # the goggles' log names the file their Album plays (playback.py)
                 extra.setdefault('make_playback', self._make_playback)
-            rx = ReceiveSession(make(), ffmpeg=self._find_ffmpeg(), folder=self.folder,
+            folder, ffmpeg = output or (self.folder, self._find_ffmpeg())
+            rx = ReceiveSession(make(), ffmpeg=ffmpeg, require_mp4=True, folder=folder,
                                 record=record, net=self._current_net, **extra)
             rx.claim()                      # before the busy check: gui/stream.py sees it from here on
             if self._pc_busy():
                 rx.release()
                 return _answer(False, 'shell.rx_msg_busy_pc')
+            self._starting = rx
+        try:
             rx.start()
+        except BaseException as error:
+            with self._lock:
+                self._starting = None
+            if not isinstance(error, Exception):
+                raise
+            return _answer(False, 'shell.rx_msg_error', rawwriter.describe(error))
+        with self._lock:
+            self._starting = None
+            self._collect_tile_warnings()  # the previous run may have ended between page polls
             self._rx = rx
             self._source = source
             if self._fallback is not None and not adb_mode and source == 'live':
@@ -531,16 +649,33 @@ class ReceiveApi(js.ReceiveApi):
         """Stop / the window close: a running service-mode step begins nothing (under the lock _begin checks it
         under). -> the session to stop, if any."""
         with self._lock:
-            if self._reaching:
+            if self._checking_output or self._reaching:
                 self._cancel.set()
-            return self._rx
+            return self._starting or self._rx
 
     def stop(self):
-        self._run_log('Goggles -> PC: Stop pressed')
         rx = self._cancel_reach()
-        if rx is None or not rx.running():
+        if rx is None:
+            self._run_log('Goggles -> PC: Stop pressed')
             return _answer(True, 'shell.rx_msg_idle')
-        rx.stop()
+        rx.stop()           # first: the recording's store limit counts from the Stop, even with a stuck log
+        self._run_log('Goggles -> PC: Stop pressed')
+        return _answer(True, 'shell.rx_msg_idle')
+
+    def _collect_tile_warnings(self):
+        """Under the API lock, give each warning a number unique across Starts of this tab."""
+        source = getattr(self._rx, 'source', None)
+        take = getattr(source, 'take_tile_warnings', None)
+        if take:
+            for _, text in take():
+                self._tile_seq += 1
+                self._tile_warnings.append((self._tile_seq, text))
+
+    def dismiss_tile_warning(self, number=None):
+        """Dismiss just the rendered card. A delayed duplicate click cannot dismiss its successor."""
+        with self._lock:
+            if self._tile_warnings and (number is None or number == self._tile_warnings[0][0]):
+                self._tile_warnings.popleft()
         return _answer(True, 'shell.rx_msg_idle')
 
     def record(self, on):
@@ -578,11 +713,14 @@ class ReceiveApi(js.ReceiveApi):
         if not chosen:
             return _answer(False, 'shell.rx_msg_idle', '')
         self._folder = str(chosen)
-        save_folder(self._folder, self._settings_base)
-        return _answer(True, 'shell.rx_msg_idle', self._folder)
+        if not save_folder(self._folder, self._settings_base):
+            return _answer(False, 'shell.rx_msg_error', 'could not save the folder setting: ' + self._folder)
+        detail = ('next Start: ' if self._running() else '') + self._folder
+        return _answer(True, 'shell.rx_msg_idle', detail)
 
     def open_folder(self):
-        folder = self.folder
+        rx = self._rx
+        folder = rx.folder if rx is not None and rx.running() else self.folder
         try:
             os.makedirs(folder, exist_ok=True)
             self._opener(folder)

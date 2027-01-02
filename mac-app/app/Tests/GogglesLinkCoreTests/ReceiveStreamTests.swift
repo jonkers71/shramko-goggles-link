@@ -71,6 +71,44 @@ struct ReceiveStreamTests {
         #expect(status.dropped == 1 && status.pipeDropped == 2)
     }
 
+    @Test("Das Ergebnis jeder Aufnahme des Laufs kommt in der Statuszeile an")
+    func parsesRecordingOutcomes() throws {
+        let line = #"{"v":1,"event":"receive","phase":"idle","message":"record_incomplete","#
+            + #""detail":"the units with pictures 4 and 5 never arrived File: /Users/x/a.h264","#
+            + #""recordings":[{"result":"incomplete","file":"/Users/x/a.h264","detail":"never whole"},"#
+            + #"{"result":"saved","file":"/Users/x/b.h264","detail":"ffmpeg was not found"}]}"#
+
+        guard case .status(let status) = ReceiveLine.parse(line: line) else {
+            Issue.record("not a status line")
+            return
+        }
+        #expect(status.recordings.count == 2)
+        #expect(status.recordings.map(\.result) == ["incomplete", "saved"])  // Reihenfolge, unvollständig ≠
+        #expect(status.recordings[0].file == "/Users/x/a.h264")              // fehlgeschlagen, eine spätere
+        #expect(status.recordings[0].detail == "never whole")                // gespeicherte verdeckt sie nicht
+        #expect(status.hasRecordOutcome)
+    }
+
+    @Test("Ohne Ergebnisliste bleibt sie leer")
+    func statusWithoutRecordings() {
+        guard case .status(let status) = ReceiveLine.parse(line: #"{"v":1,"event":"receive","phase":"live"}"#) else {
+            Issue.record("not a status line")
+            return
+        }
+        #expect(status.recordings.isEmpty)
+        #expect(!status.hasRecordOutcome)
+    }
+
+    @Test("Die speziellen Aufnahme-Meldungen sind dem Ende des Helfers gegenüber eigenständig",
+          arguments: ["record_failed", "record_refused", "record_incomplete"])
+    func recordOutcomeMessages(message: String) {
+        var status = ReceiveStatus()
+        status.message = message
+        #expect(status.hasRecordOutcome)        // das Modell behält sie bei einem Exit-Code ≠ 0
+        status.message = "saved"
+        #expect(!status.hasRecordOutcome)
+    }
+
     @Test("Ohne Messwerte bleiben die Zahlen leer")
     func statusWithoutNumbers() {
         let line = #"{"v":1,"event":"receive","phase":"waiting_link","message":"no_adapter","detail":"","#
@@ -127,6 +165,27 @@ struct ReceiveStreamTests {
         #expect(ReceiveLine.parse(line: #"{"v":1,"event":"exit","code":3}"#) == .exit(3))
         #expect(ReceiveLine.parse(line: #"{"v":1,"event":"log","level":"info","text":"hi"}"#) == .log("hi"))
         #expect(ReceiveLine.parse(line: "Traceback (most recent call last):") == .unparsed("Traceback (most recent call last):"))
+    }
+
+    @Test("Die Kachel-Warnung der Statuszeile (T5): nur wenn der Helfer sie sendet")
+    func parsesTileWarning() {
+        let with = #"{"v":1,"event":"receive","phase":"waiting_picture","message":"waiting_picture","detail":"","#
+            + #""tile_warning":"share tile: this program sent the switch-on but the tile could not be read back; "#
+            + #"it may still be on"}"#
+        guard case .status(let warned) = ReceiveLine.parse(line: with) else {
+            Issue.record("not a status line")
+            return
+        }
+        #expect(warned.tileWarning.hasPrefix("share tile:"))
+        #expect(warned.tileWarning.contains("may still be on"))
+
+        let without = #"{"v":1,"event":"receive","phase":"live","message":"live"}"#
+        guard case .status(let clean) = ReceiveLine.parse(line: without) else {
+            Issue.record("not a status line")
+            return
+        }
+        #expect(clean.tileWarning.isEmpty)      // the key is optional: no warning stays an empty card
+        #expect(ReceiveStatus().tileWarning.isEmpty)
     }
 
     @Test("Der Empfänger startet mit demselben Python wie der Sender")

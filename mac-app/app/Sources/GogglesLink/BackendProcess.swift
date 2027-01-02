@@ -14,18 +14,24 @@ final class BackendProcess {
     private let process = Process()
     private let stdinPipe = Pipe()
     private let onLine: (String) -> Void
+    private let onLineDropped: () -> Void
     private let onEnd: (Int) -> Void
     private var reader: Task<Void, Never>?
     private var stopRequested = false
 
     convenience init(command: BackendCommand, onEvent: @escaping (BackendEvent) -> Void,
-                     onEnd: @escaping (Int) -> Void) {
-        self.init(command: command, onLine: { onEvent(BackendEvent.parse(line: $0)) }, onEnd: onEnd)
+                     onEnd: @escaping (Int) -> Void, onLineDropped: @escaping () -> Void = {}) {
+        self.init(command: command, onLine: { onEvent(BackendEvent.parse(line: $0)) }, onEnd: onEnd,
+                  onLineDropped: onLineDropped)
     }
 
     /// Every output line as it comes (the Analog FPV panel parses its own: AnalogMessage).
-    init(command: BackendCommand, onLine: @escaping (String) -> Void, onEnd: @escaping (Int) -> Void) {
+    /// `onLineDropped` fires once a run when the line buffer had to drop a line beyond its limit:
+    /// that line's content is gone, so whatever it reported is unavailable (never silent).
+    init(command: BackendCommand, onLine: @escaping (String) -> Void, onEnd: @escaping (Int) -> Void,
+         onLineDropped: @escaping () -> Void = {}) {
         self.onLine = onLine
+        self.onLineDropped = onLineDropped
         self.onEnd = onEnd
         process.executableURL = URL(fileURLWithPath: command.executable)
         process.arguments = command.arguments
@@ -103,10 +109,15 @@ final class BackendProcess {
 
     private func consume(_ chunks: AsyncStream<Data>) async {
         var buffer = LineBuffer()
+        var announcedDrop = false
         for await chunk in chunks {
             let result = buffer.appending(chunk)
             buffer = result.buffer
             result.lines.forEach { onLine($0) }
+            if buffer.droppedOversizedLine, !announcedDrop {
+                announcedDrop = true
+                onLineDropped()
+            }
         }
         if let rest = buffer.remainder {
             onLine(rest)
@@ -234,17 +245,29 @@ final class ReceiveProcess {
 
     private func consumeStatus(_ chunks: AsyncStream<Data>) async {
         var buffer = LineBuffer()
+        var announcedDrop = false
         for await chunk in chunks {
             let result = buffer.appending(chunk)
             buffer = result.buffer
             result.lines.forEach { onLine(ReceiveLine.parse(line: $0)) }
+            if buffer.droppedOversizedLine, !announcedDrop {
+                announcedDrop = true
+                onLine(.oversizedLine)
+            }
         }
         if let rest = buffer.remainder {
-            onLine(ReceiveLine.parse(line: rest))
+            // The line never got its newline: it cannot be completed, so it is reported as
+            // truncated ("result unavailable"), not parsed as if it were whole.
+            onLine(.truncatedLine(rest))
         }
         while process.isRunning {
             try? await Task.sleep(for: Self.exitPoll)
         }
-        onEnd(Int(process.terminationStatus))
+        // Status EOF can precede the final video callback. The termination
+        // handler above already closes both streams after the drain grace.
+        await videoReader?.value
+        // Negative numbers distinguish a signal from an ordinary helper exit code.
+        let status = Int(process.terminationStatus)
+        onEnd(process.terminationReason == .uncaughtSignal ? -status : status)
     }
 }

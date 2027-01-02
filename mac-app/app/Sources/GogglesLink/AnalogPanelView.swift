@@ -24,7 +24,10 @@ final class AnalogPanelModel {
         guard backend == nil, let command else { return }
         signal(SIGPIPE, SIG_IGN)        // a helper that already ended must not end the app when a request is written
         let backend = BackendProcess(command: command, onLine: { [weak self] line in self?.receive(line) },
-                                     onEnd: { [weak self] _ in self?.ended() })
+                                     onEnd: { [weak self] _ in self?.ended() },
+                                     onLineDropped: { [weak self] in
+                                         self?.state.helperError = LineBuffer.oversizedLineNotice
+                                     })
         do {
             try backend.start()
         } catch {

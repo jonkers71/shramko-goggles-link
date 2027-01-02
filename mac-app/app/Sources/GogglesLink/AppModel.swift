@@ -243,7 +243,8 @@ final class AppModel {
         let process = BackendProcess(
             command: command,
             onEvent: { [weak self] event in self?.receive(event) },
-            onEnd: { [weak self] code in self?.backendEnded(exitCode: code) })
+            onEnd: { [weak self] code in self?.backendEnded(exitCode: code) },
+            onLineDropped: { [weak self] in self?.noteLineDropped() })
         do {
             try process.start()
             backend = process
@@ -262,6 +263,12 @@ final class AppModel {
 
     private func receive(_ event: BackendEvent) {
         snapshot = snapshot.applying(event)
+    }
+
+    /// The line buffer dropped an oversized line of the helper's output: say so in the run's log;
+    /// whatever that line reported is unavailable.
+    private func noteLineDropped() {
+        snapshot = snapshot.applying(.log(.warn, LineBuffer.oversizedLineNotice))
     }
 
     private func backendEnded(exitCode: Int) {

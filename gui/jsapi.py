@@ -545,7 +545,10 @@ class ReceiveApi:
         start), 'sources': ['live'] or ['live', 'screencast'] (while goggles in tinkerglass' USB mode are found),
         'step': 'service_mode' while Start's service-mode step runs (phase 'preparing': the button is an enabled Stop)
         else '', 'fallback': why service mode was not used while the session on the goggles' USB network path runs
-        because of it, else ''}.
+        because of it, else '', 'tile_warning': str (gl-wp3-fix1, T5): this program switched the share tile on but
+        could not confirm it off again; kept apart from 'message'/'detail' and kept, unchanged, until the user
+        dismisses it (dismiss_tile_warning) — a new Start, a later success, another message or another warning
+        never clears or overwrites it; '' when none is pending}.
         Never waits for the network read or the USB look."""
         raise NotImplementedError
 
@@ -556,6 +559,11 @@ class ReceiveApi:
 
     def stop(self):
         """Stop receiving; a recording is remuxed to .mp4 on the way out (state shows stopping, then idle/saved)."""
+        raise NotImplementedError
+
+    def dismiss_tile_warning(self, number=None):
+        """Dismiss the share-tile warning of state()['tile_warning'] (T5): it goes and does not come back for that
+        incident. Pass the displayed tile_warn_seq so a stale click does nothing. ok(rx_msg_idle) also before any session (a no-op)."""
         raise NotImplementedError
 
     def record(self, on):
