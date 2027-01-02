@@ -812,11 +812,15 @@ def test_receiving_preview_status_record_and_stop_all_work_while_the_disk_is_stu
 def test_a_hung_run_log_append_never_holds_a_stop(rig, monkeypatch):
     """The tab's run-log append hanging on a stuck disk (here a stand-in log function on a gate) must not
     hold the Stop: the Stop is issued first and the log line lands when the log answers again."""
+    if sys.platform == 'win32':
+        # Preflight uses shutil.which before StandInPopen launches the script with Python.
+        monkeypatch.setenv('PATHEXT', (os.environ.get('PATHEXT') or '.COM;.EXE;.BAT;.CMD') + ';.PY')
     rig.hanglog = HangLog()
     monkeypatch.setattr(share_switch, 'run_log', rig.hanglog)    # what api._run_log falls back to
     src = rig.source()
     api = rig.api(src, ffmpeg=lambda: rig.converter, session_options={'make_preview': lambda *_: FakePreview()})
-    assert api.start({'consent': True, 'record': True})['ok']
+    start = api.start({'consent': True, 'record': True})
+    assert start['ok'], start
     assert wait_for(lambda: api.state()['phase'] == 'live', 10)
     rig.hanglog.gate.clear()                                     # the run log's disk answers nothing now
     t0 = time.monotonic()
