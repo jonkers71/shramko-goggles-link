@@ -285,7 +285,12 @@ class RawWriter:
         if deadline is None:
             self._done.wait()
         else:
-            self._done.wait(max(0.0, deadline - self._clock()))
+            # A timed event wait can expire before the monotonic deadline on Windows.
+            while not self._done.is_set():
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    break
+                self._done.wait(remaining)
         if not self._done.is_set():
             return None, ''
         if deadline is not None and not self.cause and self._done_at > deadline:

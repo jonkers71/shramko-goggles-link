@@ -68,3 +68,33 @@ def test_failed_writer_is_still_owned_at_stop(tmp_path, monkeypatch, hold, timeo
     assert job.done.wait(2)
     assert Path(row['file']).read_bytes() == IDR + P
     assert len(rx.snapshot()['recordings']) == 1
+
+
+@pytest.mark.parametrize('complete, expected', [(True, (True, '')), (False, (None, ''))])
+def test_early_wake_keeps_the_original_deadline(monkeypatch, complete, expected):
+    now = [10.0]
+    writer = rawwriter.RawWriter(None, clock=lambda: now[0])
+    wait = writer._done.wait
+    waits = []
+
+    def early_wake(timeout):
+        waits.append(timeout)
+        if len(waits) == 1:
+            now[0] = 10.995
+            return False
+        assert len(waits) == 2
+        if complete:
+            now[0] = 10.998
+            writer.end()
+            assert wait(2)
+            return True
+        now[0] = 11.0
+        return False
+
+    try:
+        monkeypatch.setattr(writer._done, 'wait', early_wake)
+        assert writer.wait_done(11.0) == expected
+        assert waits == pytest.approx([1.0, .005])
+    finally:
+        writer.end()
+        assert wait(2)
