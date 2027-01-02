@@ -493,3 +493,28 @@ def test_the_tab_knows_both_messages_in_every_language():
             assert table[pb.SHOWING] != en[pb.SHOWING], path.stem
     shell = (I18N.parent / 'shell.html').read_text(encoding='utf-8')
     assert json.dumps(en[pb.COPYING], ensure_ascii=False) in shell
+
+
+@pytest.mark.parametrize('message', [pb.SHOWING, pb.COPYING])
+def test_album_playback_cannot_start_a_recording(tmp_path, message):
+    from gui.recv.session import ReceiveSession
+    from test_recv_ingress import IDR
+
+    rx = ReceiveSession(None, folder=tmp_path)
+    rx.phase = 'live'
+    rx._playback = FakeView(dict(active=message == pb.SHOWING, message=message, vars={}, detail=''))
+    try:
+        ok, reason, detail = rx.set_record(True)
+        assert not ok and reason == 'shell.rx_help_album' and 'record' in detail
+        assert not rx.snapshot()['recording'] and not rx.snapshot()['recordings']
+        assert not list(tmp_path.iterdir())
+        view, rx._playback._view = rx._playback._view, None
+        assert rx.set_record(True)[0]
+        rx._on_unit(IDR, time.monotonic())
+        rx._playback._view = view
+        assert rx.set_record(False)[0]
+    finally:
+        rx.stop()
+        rx._finish()
+    row, = rx.snapshot()['recordings']
+    assert row['result'] == 'saved' and Path(row['file']).read_bytes() == IDR

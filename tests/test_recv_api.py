@@ -1,5 +1,6 @@
 """lane 181-recv: ReceiveApi (window namespace `receive`) and the busy checks both ways: no receive while the PC ->
 goggles Session runs, no PC -> goggles start while receiving. Sources and the network are faked; no goggles."""
+import sys
 import time
 
 import pytest
@@ -14,7 +15,8 @@ from gui.recv import session as session_mod
 from gui.recv.source import Source
 
 STATE_KEYS = {'phase', 'message', 'detail', 'vars', 'preview_url', 'recording', 'record_file', 'folder', 'stats',
-              'can_start', 'net', 'source', 'sources', 'step', 'fallback'}   # step, fallback: G8 59c28050 F1/F2a
+              'can_start', 'net', 'source', 'sources', 'step', 'fallback', 'recordings'}   # step, fallback: G8
+              # 59c28050 F1/F2a; recordings: every ended recording's result
 STATS_KEYS = {'width', 'height', 'fps', 'mbps', 'pictures', 'dropped', 'seconds'}
 
 
@@ -76,11 +78,12 @@ def wait_for(check, timeout=5.0):
 def test_the_contract_namespace_and_its_implementation():
     assert js.NAMESPACES['receive'] is js.ReceiveApi and issubclass(api_mod.ReceiveApi, js.ReceiveApi)
     assert js.public_methods(api_mod.ReceiveApi) == js.public_methods(js.ReceiveApi)
-    assert len(api_mod.MESSAGES) == 29 and all(m.startswith('shell.rx_msg_') for m in api_mod.MESSAGES)
+    assert 'shell.rx_msg_record_unknown' in api_mod.MESSAGES
+    assert len(api_mod.MESSAGES) == 32 and all(m.startswith('shell.rx_msg_') for m in api_mod.MESSAGES)
 
 
 def test_the_idle_state_has_the_contract_shape(make_api, tmp_path):
-    state = make_api(net='needs_setup').state()
+    state = make_api(net='needs_setup', platform='win32').state()
     assert set(state) == STATE_KEYS and set(state['stats']) == STATS_KEYS
     assert state['phase'] == 'idle' and state['message'] == 'shell.rx_msg_idle' and state['can_start'] is True
     assert state['net'] == 'needs_setup' and state['preview_url'] == '' and state['recording'] is False
@@ -101,8 +104,15 @@ def test_the_pc_to_goggles_stream_is_refused_while_receiving(make_api, monkeypat
     import winpnp
     monkeypatch.setattr(winpnp, 'dji_assistant_processes', lambda *a, **k: [(1, 'x.exe')])   # never reached
     pc = stream.Session(core=object())
-    api = make_api(pc=pc, net='several')
+    api = make_api(pc=pc, net='several', platform='win32')
+    blocked = api.start({'consent': True})
+    assert not blocked['ok'] and blocked['message'] == 'shell.rx_msg_several'
+    assert not session_mod.receiving()
+    # Start on an unambiguous route. Ambiguity discovered while waiting still holds the PC busy.
+    api._net_status = lambda: 'no_adapter'
     out = api.start({'consent': True})
+    api._net_status = lambda: 'several'
+    api._refresh_net(block=True)
     check_answer(out)
     assert out['ok'] and session_mod.receiving()
     assert wait_for(lambda: api.state()['phase'] == 'waiting_link')
@@ -134,7 +144,7 @@ def test_a_second_start_and_record_without_a_session(make_api):
 ])
 def test_the_network_step_answers(make_api, result, ok, message):
     reads = []
-    api = make_api(net_setup=lambda: result)
+    api = make_api(net_setup=lambda: result, platform='win32')
     api._net_status = lambda: reads.append(1) or 'ready'
     out = api.setup_network()
     check_answer(out)
@@ -160,7 +170,7 @@ class Net:
 
 def test_start_runs_the_network_step_itself_after_a_goggles_power_on(make_api):
     net = Net({'result': 'ok', 'detail': 'added'})
-    api = make_api(net='ready', net_setup=net.setup)
+    api = make_api(net='ready', net_setup=net.setup, platform='win32')
     api._net_status = net.status          # the cached state says ready: Start reads it fresh
     out = api.start({'consent': True, 'record': False})
     check_answer(out)
@@ -178,7 +188,8 @@ def test_start_runs_the_network_step_itself_after_a_goggles_power_on(make_api):
 ])
 def test_start_answers_a_cancelled_or_failed_network_step_and_does_not_start(make_api, result, message):
     net = Net(result)
-    api = make_api(net='needs_setup', net_setup=net.setup)
+    # Recording prerequisites pass, so the failing network step is reached. No conversion runs.
+    api = make_api(net='needs_setup', net_setup=net.setup, ffmpeg=lambda: sys.executable, platform='win32')
     api._net_status = net.status
     out = api.start({'consent': True, 'record': True})
     check_answer(out)
@@ -191,13 +202,19 @@ def test_start_answers_a_cancelled_or_failed_network_step_and_does_not_start(mak
 def test_start_runs_no_network_step_when_it_is_not_needed_or_the_pc_stream_runs(make_api):
     for state in ('ready', 'no_adapter', 'several', 'unknown'):
         net = Net({'result': 'ok', 'detail': ''}, state)
-        api = make_api(net=state, net_setup=net.setup)
+        api = make_api(net=state, net_setup=net.setup, platform='win32')
         api._net_status = net.status
-        assert api.start({'consent': True})['ok'] is True and net.steps == 0, state
+        out = api.start({'consent': True})
+        assert net.steps == 0, state
+        if state == 'several':
+            assert out['ok'] is False and out['message'] == 'shell.rx_msg_several'
+            assert not session_mod.receiving() and api._rx is None
+            continue
+        assert out['ok'] is True, state
         check_answer(api.stop())
         assert wait_for(lambda: not session_mod.receiving())
     net = Net({'result': 'ok', 'detail': ''})
-    api = make_api(pc=PC(busy=True), net='needs_setup', net_setup=net.setup)
+    api = make_api(pc=PC(busy=True), net='needs_setup', net_setup=net.setup, platform='win32')
     assert api.start({'consent': True})['message'] == 'shell.rx_msg_busy_pc' and net.steps == 0
 
 

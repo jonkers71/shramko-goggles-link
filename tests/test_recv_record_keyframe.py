@@ -136,7 +136,7 @@ class FakeRemux:
 
     def __call__(self, cmd, **kw):
         self.commands.append(cmd)
-        Path(cmd[-1]).write_bytes(b'\0' * self.size)
+        kw['stdout'].write(b'\0' * self.size)
         return subprocess.CompletedProcess(cmd, self.code, b'', b'')
 
 
@@ -149,13 +149,17 @@ def test_an_mp4_without_the_video_keeps_the_h264(tmp_path):
     assert 'raw H.264 file is kept' in detail and '262 bytes of MP4' in detail, detail
 
 
-def test_an_mp4_just_under_half_fails_and_from_half_up_it_is_saved(tmp_path):
+def test_mp4_size_alone_never_proves_the_video(tmp_path, monkeypatch):
     rec = _record(tmp_path / 'a', DJI)
     raw = rec.path.stat().st_size
     assert rec.finish('ffmpeg', fps=50, run=FakeRemux(raw // 2 - 1))[0] == 'failed' and rec.path.is_file()
     rec = _record(tmp_path / 'b', DJI)
-    result, file, _ = rec.finish('ffmpeg', fps=50, run=FakeRemux(rec.path.stat().st_size // 2 + 1))
-    assert result == 'saved' and file.endswith('.mp4') and not rec.path.exists()
+    def reject(*args):
+        raise ValueError('junk instead of video')
+
+    monkeypatch.setattr(rec, '_verify', reject)
+    result, file, reason = rec.finish('ffmpeg', fps=50, run=FakeRemux(rec.path.stat().st_size // 2 + 1))
+    assert result == 'failed' and file == str(rec.path) and rec.path.is_file() and 'junk' in reason
 
 
 def test_the_remux_copies_pictures_before_the_first_keyframe_too(tmp_path):
@@ -168,9 +172,12 @@ def test_ffmpeg_keeps_every_picture_of_a_joined_stream(tmp_path):
     rec = _record(tmp_path, DJI)
     pictures = rec.pictures
     result, file, detail = rec.finish(FFMPEG, fps=50)
-    assert result == 'saved', detail
-    mp4 = Path(file)
-    assert mp4.suffix == '.mp4' and mp4.stat().st_size > sum(len(u) for u in DJI[5:]) // 2
+    # The synthetic slices exercise packet copy but contain deliberate decoder errors.
+    # FFmpeg reports these on stderr even on exit 0. Keep both fixtures, publish neither.
+    assert result == 'failed' and 'ffmpeg exit' in detail and Path(file) == rec.path, detail
+    assert not list(tmp_path.glob('*.mp4')) and rec.path.is_file()
+    mp4, = tmp_path.glob('*.part')
+    assert mp4.stat().st_size > sum(len(u) for u in DJI[5:]) // 2
     probe = Path(FFMPEG).with_name('ffprobe.exe' if os.name == 'nt' else 'ffprobe')
     probe = str(probe) if probe.is_file() else shutil.which('ffprobe')
     if not probe:

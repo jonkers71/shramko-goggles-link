@@ -220,6 +220,8 @@
 "Receiving stopped: %@" = "Empfang beendet: %@";
 "Saved: %@" = "Gespeichert: %@";
 "Recording failed: %@" = "Aufnahme fehlgeschlagen: %@";
+"Recording was not started: %@" = "Aufnahme wurde nicht gestartet: %@";
+"Recording is incomplete: %@" = "Aufnahme ist unvollständig: %@";
 "Press Start when the goggles are ready." = "Drücke Starten, wenn die Brille bereit ist.";
 "Looking for the goggles on USB. Use a data cable. Is “OTG Wired Connection to Computer” on? DJI lets you change it only with the cable out." = "Suche die Brille am USB. Nimm ein Datenkabel. Ist „OTG Wired Connection to Computer“ an? DJI lässt es nur bei abgezogenem Kabel umschalten.";
 "The picture stopped. Asking the goggles for it again." = "Das Bild ist stehen geblieben. Die Brille wird erneut danach gefragt.";
@@ -288,3 +290,15 @@
 "Everything that is open" = "Alles, was offen ist";
 "Start receiving from the goggles?" = "Empfang von der Brille starten?";
 "Start changes three things on the goggles. Service mode: the goggles stay in it until you switch them off. The “Share Liveview to Mobile Device via Wi-Fi” tile is switched on; Stop switches it back off if this app switched it on. The small program ggl_lvrelay is copied to /data/local/tmp on the goggles; Stop deletes it. If the app crashes or the cable is pulled, ggl_lvrelay stays on the goggles until the next Start and Stop, or until you delete it; switching the goggles off still ends service mode and switches the tile off." = "Starten ändert drei Dinge an der Brille. Servicemodus: Die Brille bleibt darin, bis du sie ausschaltest. Die Kachel „Share Liveview to Mobile Device via Wi-Fi“ wird eingeschaltet; Stoppen schaltet sie wieder aus, wenn diese App sie eingeschaltet hat. Das kleine Programm ggl_lvrelay wird nach /data/local/tmp auf die Brille kopiert; Stoppen löscht es. Stürzt die App ab oder wird das Kabel gezogen, bleibt ggl_lvrelay auf der Brille bis zum nächsten Starten und Stoppen oder bis du es löschst; Ausschalten der Brille beendet trotzdem den Servicemodus und schaltet die Kachel aus.";
+"Recording folder" = "Aufnahmeordner";
+"Last reported file" = "Zuletzt gemeldete Datei";
+"Saved" = "Gespeichert";
+"Incomplete" = "Unvollständig";
+"MP4 saved and playback verified. Recording completeness is unknown." = "MP4 gespeichert und Wiedergabe geprüft. Die Vollständigkeit der Aufnahme ist unklar.";
+"MP4 saved and playback verified. Recording completeness is unknown. %@" = "MP4 gespeichert und Wiedergabe geprüft. Die Vollständigkeit der Aufnahme ist unklar. %@";
+"Completeness unknown" = "Vollständigkeit unbekannt";
+"Failed" = "Fehlgeschlagen";
+"Recording refused" = "Aufnahme abgelehnt";
+"No video recorded" = "Kein Video aufgenommen";
+"Result unavailable" = "Ergebnis nicht verfügbar";
+"Recording completeness unknown: %@" = "Vollständigkeit der Aufnahme unbekannt: %@";

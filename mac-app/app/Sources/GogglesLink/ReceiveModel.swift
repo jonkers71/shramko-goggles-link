@@ -76,7 +76,19 @@ final class ReceiveModel {
 
     private func receive(_ line: ReceiveLine) {
         switch line {
-        case .status(let new):
+        case .status(var new):
+            // Results only ever accumulate within one run. Keep accepting live state even when
+            // a damaged snapshot drops or changes a result that the helper already reported.
+            let lostHistory = !new.recordings.starts(with: status.recordings)
+            if lostHistory {
+                new.recordings = status.recordings
+            }
+            // The pinned warning can also be the only evidence of a file that could not be created.
+            if status.hasRecordOutcome && new.phase != .error &&
+                (lostHistory || !new.hasRecordOutcome || new.detail.isEmpty) {
+                new.message = status.message
+                new.detail = status.detail
+            }
             status = new
             isListening = true
         case .log(let text):
@@ -94,7 +106,12 @@ final class ReceiveModel {
         isRunning = false
         isListening = false
         feeder.reset()
-        if exitCode != 0 && status.phase != .error {
+        // A non-zero exit only repeats an outcome the helper's last status line already named (a failed,
+        // refused or incomplete recording, or a Record that never got its file): keep that specific message
+        // and detail. Only a problem the helper could not describe becomes the generic error.
+        let interrupted = status.recording
+        status.recording = false
+        if (exitCode != 0 || interrupted) && status.phase != .error && !status.hasRecordOutcome {
             endedBadly = true
             status.phase = .error
             status.message = "error"

@@ -43,9 +43,16 @@ REAL_REACH = api_mod.reach_service      # conftest replaces it in every test; th
 class FakeProtocol:
     """LiveProtocol as UdpLiveSource uses it: b'C' is the goggles' confirmation, b'V' a video unit, else status."""
     dropped_units = 0
+    completed = (1, 1, None)
 
-    def __init__(self, session=None):
+    def __init__(self, session=None, ingress=None):
         pass
+
+    def discard(self):
+        pass
+
+    def unfinished(self):
+        return []
 
     def create_handshake(self):
         return b'H'
@@ -160,6 +167,7 @@ def test_the_session_shows_the_reason_in_the_status_line(sessions, tmp_path):  #
                         timeout=5)
         assert snap and snap['phase'] == 'waiting_picture', rx.snapshot()
         assert ('127.0.0.1:%d' % port) in snap['detail'] and 'no reply at all' in snap['detail'], snap
+        assert wait_for(lambda: logs, timeout=2)  # asynchronous status log
         assert len(logs) == 1 and 'Goggles -> PC (USB network): no answer from 127.0.0.1:%d' % port in logs[0]
     finally:
         silent.close()
